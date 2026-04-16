@@ -1,0 +1,23 @@
+{
+  "name": "drift-memory",
+  "version": "0.1.0",
+  "description": "Drift — 공간 기억 체계. 경험을 도시처럼 배치하고, AI가 그 도시를 유영하며 맥락을 해상한다.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "drift": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "tsx": "^4.19.0",
+    "@types/node": "^22.0.0"
+  }
+}
