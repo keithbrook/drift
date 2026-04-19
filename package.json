@@ -1,11 +1,11 @@
 {
-  "name": "drift-memory",
-  "version": "0.1.0",
-  "description": "Drift — 공간 기억 체계. 경험을 도시처럼 배치하고, AI가 그 도시를 유영하며 맥락을 해상한다.",
+  "name": "dosi-memory",
+  "version": "0.2.0",
+  "description": "DOSI — 공간정보체계를 활용한 LLM 맥락 해상 엔진. 경험을 도시처럼 배치하고, AI가 그 도시를 유영하며 맥락을 해상한다.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "drift": "dist/index.js"
+    "dosi": "dist/index.js"
   },
   "scripts": {
     "build": "tsc",
@@ -13,11 +13,13 @@
     "dev": "tsx src/index.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1"
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@xenova/transformers": "^2.17.2",
+    "sharp": "^0.34.5"
   },
   "devDependencies": {
-    "typescript": "^5.5.0",
+    "@types/node": "^22.0.0",
     "tsx": "^4.19.0",
-    "@types/node": "^22.0.0"
+    "typescript": "^5.5.0"
   }
 }
