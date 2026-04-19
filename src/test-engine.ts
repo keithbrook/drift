@@ -20,9 +20,10 @@ store.setDomain('건강', { label: '건강', color: '#bad4ba' });
 store.saveNow();
 
 const engine = new SpatialMemoryEngine(store);
+await engine.rebuildIndex();
 
 console.log('=== Test 1: resolve_context("MCP 서버") ===');
-const ctx = engine.resolveContext('MCP 서버 아키텍처');
+const ctx = await engine.resolveContext('MCP 서버 아키텍처');
 console.log('matched:', ctx.matchedNodes.length, '노드');
 console.log('top:', ctx.matchedNodes.slice(0,3).map(n => `${n.label}(${n.score.toFixed(2)})`));
 console.log('domainMix:', ctx.domainMix);
@@ -33,17 +34,18 @@ const shard = engine.storeMemory('MCP 서버 프로토타입 완성.', 'MCP 서�
 console.log('shard:', shard.id, '앵커:', shard.anchorNodeIds);
 
 console.log('\n=== Test 3: resolve with shard ===');
-const ctx2 = engine.resolveContext('MCP');
+const ctx2 = await engine.resolveContext('MCP');
 console.log('shards found:', ctx2.relevantShards.length);
 
 console.log('\n=== Test 4: 건강 도메인 ===');
-const ctx3 = engine.resolveContext('자전거 라이딩');
+const ctx3 = await engine.resolveContext('자전거 라이딩');
 console.log('matched:', ctx3.matchedNodes.map(n => n.label));
 
 console.log('\n=== Test 5: add_node ===');
 const newNode = engine.addNode('IndexedDB 통합', '업무', '3개 독립 연결을 싱글톤으로', 'n1');
+await engine.rebuildIndex();
 console.log('new node:', newNode.id, 'at', newNode.x.toFixed(3), newNode.y.toFixed(3));
-const ctx4 = engine.resolveContext('IndexedDB');
+const ctx4 = await engine.resolveContext('IndexedDB');
 console.log('after add:', ctx4.matchedNodes.map(n => n.label));
 
 console.log('\n=== Scene Prompt ===');

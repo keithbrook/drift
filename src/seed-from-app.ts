@@ -14,7 +14,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import type { MemoryGraph, GraphNode } from './types.js';
 
 const DATA_DIR =
-  process.env.DRIFT_DATA_DIR ?? join(homedir(), '.drift');
+  process.env.DOSI_DATA_DIR ?? join(homedir(), '.dosi');
 mkdirSync(DATA_DIR, { recursive: true });
 
 const graphPath = join(DATA_DIR, 'graph.json');

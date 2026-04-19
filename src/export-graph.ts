@@ -10,7 +10,7 @@ import type { GraphNode, GraphEdge, MemoryGraph } from './types.js';
 
 const APP_SRC = join(import.meta.dirname, '..', '..', 'src', 'data');
 const DATA_DIR =
-  process.env.DRIFT_DATA_DIR || join(homedir(), '.drift');
+  process.env.DOSI_DATA_DIR || join(homedir(), '.dosi');
 mkdirSync(DATA_DIR, { recursive: true });
 
 function extractNodes(raw: string): GraphNode[] {

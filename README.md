@@ -1,14 +1,26 @@
-# Drift
+# DOSI — 공간정보체계를 활용한 LLM 맥락 해상 엔진
 
-경험을 도시처럼 배치하고, AI가 그 도시를 유영하며 맥락을 해상한다.
+> 경험을 도시처럼 배치하고, AI가 그 도시를 유영하며 맥락을 해상한다.
 
-공간 기억 체계 MCP 서버. 노드(개념)를 2D 공간에 배치하고, 도메인(영역)으로 묶고, 대화 기억(shard)을 노드에 앵커링한다. 새 세션에서 쿼리하면 BM25 매칭 → 공간 근접 확산 → domain mix 분석을 거쳐 관련 맥락이 자동으로 올라온다.
+## 구조
 
-세션은 휘발되지만, 공간 기억은 영속한다.
+DOSI는 MUNGI(시각화/서비스 레이어)와 독립된 엔진이다.
+
+- **DOSI** (`mcp-server/`): 공간 기억 엔진. MCP 서버로 노출.
+- **MUNGI** (`agent-os` 루트): DOSI 위의 서비스 레이어. 네트워크맵 시각화 + 사용자 참여.
+
+## 핵심 개념
+
+- **Shard**: 추론의 직접 표면. 완성문/결과.
+- **Scene/먼지**: 맥락의 구름. shard가 시간이 지나면 scene으로 분해. 주소(거리/구)를 가짐. 앵커 역할.
+- **Node**: 공간체계 최하단 인프라. 추론에 직접 참조 안 함. scene의 주소를 만드는 하부 구조.
+
+자세한 설계: [ARCHITECTURE.md](./ARCHITECTURE.md)
 
 ## 설치
 
 ```bash
+cd mcp-server
 npm install
 npm run build
 ```
@@ -20,7 +32,7 @@ npm run build
 ```json
 {
   "mcpServers": {
-    "drift": {
+    "dosi": {
       "command": "node",
       "args": ["<path-to>/mcp-server/dist/index.js"]
     }
@@ -28,44 +40,14 @@ npm run build
 }
 ```
 
-## Claude Code 연동
-
-프로젝트 루트 `.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "drift": {
-      "command": "node",
-      "args": ["./mcp-server/dist/index.js"]
-    }
-  }
-}
-```
-
-## 도구
-
-| 도구 | 설명 |
-|------|------|
-| `resolve_context` | 쿼리 → 관련 노드 + shard + scene prompt |
-| `store_memory` | 대화 결론을 shard로 저장 (노드 앵커링) |
-| `add_node` | 새 개념을 그래프에 추가 |
-| `add_edge` | 노드 간 관계 추가 |
-| `query_graph` | 그래프 구조 조회 |
-
-## 데이터
-
-`~/.drift/` 에 JSON 파일로 영속.
-
-- `graph.json` — 노드, 엣지, 도메인
-- `shards.json` — 대화 기억
-
-`DRIFT_DATA_DIR` 환경변수로 경로 변경 가능.
-
-## 시드
-
-기존 agent-os 앱 데이터를 가져오려면:
+## 벤치마크
 
 ```bash
-npx tsx src/export-graph.ts
+# Retrieval recall (LongMemEval 500Q)
+npx tsx benchmark/run-benchmark.ts --pure-shard
+npx tsx benchmark/run-benchmark.ts --spatial-rerank
+
+# Answer accuracy (Pure vs Spatial 비교)
+npx tsx benchmark/run-answer-bench.ts --sample
+npx tsx benchmark/run-answer-bench.ts --medium
 ```
