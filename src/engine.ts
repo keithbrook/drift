@@ -23,9 +23,11 @@ import { EmbeddingIndex, embed, cosineSimilarity } from './embedding.js';
 import { chunkSync, chunkWithEmbedding, inferDomain } from './chunker.js';
 import { assignAllAddresses, addressDecay } from './address.js';
 import { discoverStreets, streetDecay, buildAdjSet } from './street.js';
-import { placeByEmbedding, clusterToDong } from './placement.js';
+import { placeByEmbedding, placeBySpatialContext, clusterToDong } from './placement.js';
 import { renderScenePrompt } from './prompt-renderer.js';
 import { getQueryRewriter, type QueryRewriter } from './query-rewriter.js';
+import { DomainRegistry } from './domain-registry.js';
+import { inferSpatialContext, type SpatialContext } from './domain-inferer.js';
 
 // ── BM25 ─────────────────────────────────────────
 
@@ -361,6 +363,24 @@ function formatAge(ts: number): string {
 
 // ── 엔진 클래스 ──────────────────────────────────
 
+/**
+ * Street 으로부터 materialize 된 scene (P2-S4 · 2026-04-20).
+ *
+ * "scene = street view + 자기장 view + node view" 의 세 관점을 한 단위로 묶는다.
+ *   - coreNodes : LPA street label 이 같은 노드 (street 본체)
+ *   - haloNodes : core 와 ≥MIN_CORE_LINK 개 edge 가 있는 1-hop 이웃 (자기장 reach)
+ *   - shardIds  : core ∪ halo 가 걸친 shard 집합 (retrieval 시 후보)
+ *
+ * 기존 Scene (shard-grouping) 과는 별도로 유지 — node-region 관점의 새 layer.
+ * P2-S5 retrieval A/B 에서 scene 엔드포인트로 사용 후보.
+ */
+export interface MaterializedScene {
+  streetLabel: string;
+  coreNodes: Set<string>;
+  haloNodes: Set<string>;
+  shardIds: Set<string>;
+}
+
 export class SpatialMemoryEngine {
   private store: JsonStore;
   private bm25 = new BM25Index();
@@ -404,6 +424,14 @@ export class SpatialMemoryEngine {
   private streetAdj = new Map<string, Set<string>>();
 
   /**
+   * Street 기반 materialize 된 scene (P2-S4 · 2026-04-20).
+   * key  = LPA street label (substreet 이 아닌 street)
+   * val  = MaterializedScene { coreNodes, haloNodes, shardIds }
+   * rebuildSpatial() 에서 streets 갱신 후 자동 채움.
+   */
+  private streetScenes = new Map<string, MaterializedScene>();
+
+  /**
    * DistrictRegistry (2026-04-18 · Phase I).
    *
    *   districtUnits        : 구(DistrictUnit) id → Unit. 저장 시점 능동 배정으로 성장.
@@ -416,8 +444,20 @@ export class SpatialMemoryEngine {
    */
   private districtUnits = new Map<string, import('./types.js').DistrictUnit>();
   private shardToDistrictUnit = new Map<string, string>();
-  private districtMode: 'off' | 'similarity' | 'urban_plan' =
-    (process.env.DOSI_DISTRICT_MODE as 'off' | 'similarity' | 'urban_plan') ?? 'off';
+  /**
+   * districtMode 기본값 규칙 (Plan D · 2026-04-19):
+   *   · DOSI_DISTRICT_MODE 가 명시되어 있으면 그 값 우선.
+   *   · 명시 안 됐고 DOSI_DOMAIN_INFERENCE='llm'|'hybrid' 면 'similarity' 로 승격.
+   *     (LLM 이 district 정보까지 주는 모드 → 그걸 쓸 수 있게 district 레이어 활성.)
+   *   · 둘 다 미지정 → 'off' (이전과 동일).
+   */
+  private districtMode: 'off' | 'similarity' | 'urban_plan' = (() => {
+    const explicit = process.env.DOSI_DISTRICT_MODE as 'off' | 'similarity' | 'urban_plan' | undefined;
+    if (explicit) return explicit;
+    const domainMode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
+    if (domainMode === 'llm' || domainMode === 'hybrid') return 'similarity';
+    return 'off';
+  })();
   /** DistrictUnit id 생성 카운터. */
   private _districtCounter = 0;
 
@@ -445,9 +485,113 @@ export class SpatialMemoryEngine {
   private sceneAdjCutoff = parseFloat(process.env.DOSI_SCENE_ADJ_CUTOFF ?? '0.10');
   private scenePropagationWeight = parseFloat(process.env.DOSI_SCENE_PROP_WEIGHT ?? '0.3');
 
+  /**
+   * Scene merge 정책 (2026-04-20 P1'-A · scene 형성 재설계).
+   *
+   * 배경: variant-divergence diag (50 scenes / 641 shards) 에서 scene 형성 붕괴
+   *       관측. 원인: findOrCreateScene 의 BM25 overlap 0.3 threshold 가 stopword
+   *       를 거르지 않아 "I'm/looking/for/my/..." 류 boilerplate 만으로 30% 채움
+   *       → 다른 topic 도 같은 scene 에 합쳐짐.
+   *
+   * 변경:
+   *   1. extended stopword 로 query/summary 토큰 사전 필터.
+   *   2. 유효 토큰 (필터 후) 3 미만이면 매칭 시도 skip — 새 scene 강제.
+   *   3. threshold 0.3 → 0.5 상향.
+   *   4. scene 당 shard 상한 cap — 초과 scene 은 매칭 후보 제외.
+   *
+   * env:
+   *   DOSI_SCENE_MERGE_THRESHOLD     (default 0.5)
+   *   DOSI_SCENE_MERGE_MAX_SHARDS    (default 30)
+   *   DOSI_SCENE_MERGE_MIN_TOKENS    (default 3)
+   *   DOSI_SCENE_MERGE_STOP=off      (legacy 0.3 + stopword 미적용)
+   */
+  private sceneMergeThreshold = parseFloat(process.env.DOSI_SCENE_MERGE_THRESHOLD ?? '0.5');
+  private sceneMergeMaxShards = parseInt(process.env.DOSI_SCENE_MERGE_MAX_SHARDS ?? '30', 10);
+  private sceneMergeMinTokens = parseInt(process.env.DOSI_SCENE_MERGE_MIN_TOKENS ?? '3', 10);
+  private sceneMergeStopOn = process.env.DOSI_SCENE_MERGE_STOP !== 'off';
+
+  /**
+   * Scene merge 전용 stopword — pronoun · modal · article · prep · query boilerplate.
+   * sceneAdjExtendedStop (DF 기반) 와 별개. ingest 시점부터 적용 가능해야 하므로 정적.
+   */
+  private static SCENE_MERGE_STOPWORDS = new Set<string>([
+    // pronouns
+    'i', 'im', 'me', 'my', 'mine', 'myself',
+    'you', 'your', 'yours', 'yourself',
+    'we', 'us', 'our', 'ours',
+    'he', 'him', 'his', 'she', 'her', 'hers',
+    'it', 'its', 'itself',
+    'they', 'them', 'their', 'theirs',
+    // aux / modal
+    'am', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+    'do', 'does', 'did', 'doing', 'done',
+    'have', 'has', 'had', 'having',
+    'will', 'would', 'can', 'could', 'shall', 'should', 'may', 'might', 'must',
+    // articles / determiners
+    'a', 'an', 'the', 'this', 'that', 'these', 'those',
+    'some', 'any', 'all', 'each', 'every', 'no', 'few', 'many', 'most', 'more', 'much',
+    'other', 'another', 'such',
+    // prepositions / conjunctions
+    'of', 'in', 'on', 'at', 'to', 'for', 'with', 'from', 'by', 'as',
+    'into', 'onto', 'about', 'over', 'under', 'between', 'through', 'across',
+    'up', 'down', 'out', 'off', 'so', 'than', 'then',
+    'and', 'or', 'but', 'if', 'because', 'since', 'while', 'although', 'though',
+    'when', 'where', 'why', 'how', 'what', 'which', 'who', 'whom', 'whose',
+    // negators / fillers
+    'not', 'just', 'really', 'pretty', 'quite', 'very', 'too', 'also',
+    'still', 'already', 'ever', 'never', 'always', 'often', 'sometimes',
+    // user-query boilerplate (관측 기반 — top-5 거대 scene summary 에서 추출)
+    'looking', 'trying', 'planning', 'thinking', 'wondering', 'hoping',
+    'help', 'tips', 'advice', 'recommend', 'recommendations',
+    'suggest', 'suggestions', 'suggesting',
+    'know', 'think', 'thought', 'want', 'wanting', 'need', 'needs', 'needing',
+    'go', 'goes', 'going', 'getting', 'get', 'gets', 'gotten',
+    'make', 'made', 'making', 'takes', 'take', 'taking', 'took',
+    'find', 'finds', 'found', 'finding', 'keep', 'kept', 'keeping',
+    'use', 'using', 'used', 'see', 'saw', 'seeing',
+    'like', 'likes', 'liked', 'liking',
+    'one', 'two', 'three',
+    'something', 'anything', 'everything', 'nothing',
+    'someone', 'anyone', 'everyone',
+    'way', 'ways', 'thing', 'things', 'kind', 'kinds', 'sort', 'sorts',
+    'good', 'great', 'nice', 'better', 'best', 'bad', 'worse', 'worst',
+    'new', 'old',
+    'next', 'last', 'first', 'second',
+    'today', 'tomorrow', 'yesterday', 'now', 'soon', 'later', 'recent', 'recently',
+    'yes', 'yeah', 'yep', 'no', 'nope',
+    'hi', 'hey', 'hello', 'thanks', 'please',
+    'user', 'assistant', // chat role 라벨 누출 방어
+    'bit', 'lot', 'lots', 'little', 'much',
+    'here', 'there',
+    'maybe', 'perhaps', 'probably', 'possibly',
+    'much', 'few', 'several',
+    'said', 'says', 'tell', 'told', 'telling', 'ask', 'asks', 'asked', 'asking',
+    'really', 'actually', 'basically', 'definitely', 'absolutely',
+    'feel', 'felt', 'feels', 'feeling',
+    'seem', 'seems', 'seemed', 'seeming',
+    'come', 'came', 'coming', 'comes',
+    'put', 'puts', 'putting',
+    'lately', 'recently', 'currently',
+    'work', 'works', 'working', 'worked',
+  ]);
+
   /** Phase III · Query rewriter (2026-04-18 v1.0, stub — default identity).
    *  env DOSI_QUERY_REWRITE ('off'|'heuristic'|'llm') 로 전환. NEXT-SESSION-PROMPT §2.C 참조. */
   private queryRewriter: QueryRewriter = getQueryRewriter();
+
+  /** Plan C · Dynamic Domain Registry (2026-04-19).
+   *  inferDomain 의 keyword fallback 문제 (LongMemEval 60Q 의 77.5% 가 'general')
+   *  해결. embedding centroid + LLM 자연어 이름. env DOSI_DOMAIN_INFERENCE 로 활성:
+   *    · 'keyword' (default) — 기존 동작 유지 (DomainRegistry 미사용)
+   *    · 'llm' / 'hybrid'    — LLM 으로 자연어 domain 이름 생성, registry 에 등록
+   *
+   *  Default threshold (2026-04-19 Plan D 수정):
+   *  0.78/0.75 = BGE-large embedding 튜닝값 (domain-registry.ts 주석 참조).
+   *  이전 default 0.55/0.85 는 stale — Plan C v2 튜닝을 덮어쓰던 버그. */
+  private domainRegistry: DomainRegistry = new DomainRegistry({
+    admissionThreshold: parseFloat(process.env.DOSI_DOMAIN_ADMISSION ?? '0.78'),
+    mergeThreshold: parseFloat(process.env.DOSI_DOMAIN_MERGE ?? '0.75'),
+  });
   /** searchShardsOnlyMulti 에서 non-original variant 의 score decay.
    *  default 0.7 — 실험 근거 미확정, Phase III.5 QA ablation 에서 sweep 예정 (0.5 · 0.7 · 1.0). */
   private queryRewriteDecay = parseFloat(process.env.DOSI_QUERY_REWRITE_DECAY ?? '0.7');
@@ -464,6 +608,26 @@ export class SpatialMemoryEngine {
    *  env DOSI_PROMPT_LAYOUT='flat'|'scene-grouped'. Phase III.5 QA ablation 에서 V1 vs V3 비교 예정. */
   private promptLayout: 'flat' | 'scene-grouped' =
     (process.env.DOSI_PROMPT_LAYOUT as 'flat' | 'scene-grouped') ?? 'flat';
+
+  // NOTE: rerankCoherenceOn · rerankCityOn · rerankAncestryOn · rerankRecencyOn
+  //       · rerankSceneOn 은 아래쪽 (line 494 근처) 에 이미 정의됨. Stage 1 BGE
+  //       환경의 γ 역전 bisect 용 스위치. env 규약:
+  //         DOSI_RERANK_COHERENCE=off   축 1 · street coherence
+  //         DOSI_RERANK_CITY=off        축 1b · city (domain) coherence
+  //         DOSI_RERANK_ANCESTRY=off    축 2 · DAG descendant
+  //         DOSI_RERANK_RECENCY=off     축 3 · 24h 지수 감쇠
+  //         DOSI_RERANK_SCENE=off       축 4 · scene 소속 공명
+
+  /** Rerank 5-axis 개별 스위치 (2026-04-19 B1 · Stage 1 후속).
+   *  BGE embedding 환경에서 γ 역전 (all 대비 hit@1 −1.7~3.3pp) 원인 bisect 용.
+   *  default 는 전부 on = Phase II 검증된 동작.
+   *  축별 off 시켜 Mac retrieval-quality 로 각 축 기여도 측정.
+   *  env: DOSI_RERANK_COHERENCE | _ANCESTRY | _RECENCY | _SCENE | _CITY ('off' 로 disable) */
+  private rerankCoherenceOn = process.env.DOSI_RERANK_COHERENCE !== 'off';
+  private rerankAncestryOn = process.env.DOSI_RERANK_ANCESTRY !== 'off';
+  private rerankRecencyOn = process.env.DOSI_RERANK_RECENCY !== 'off';
+  private rerankSceneOn = process.env.DOSI_RERANK_SCENE !== 'off';
+  private rerankCityOn = process.env.DOSI_RERANK_CITY !== 'off';
 
   /** Phase III · Anomaly cache (2026-04-18 P2 최적화).
    *  매 쿼리 O(S) 의 전체 scene 스캔 (24h 내 shard 카운트) 제거.
@@ -624,6 +788,89 @@ export class SpatialMemoryEngine {
     return hits.map((h) => ({ shardId: h.shardId, score: h.score }));
   }
 
+  /**
+   * 공개 Retrieval API (P0 · 2026-04-20).
+   *
+   * 배경: resolveContext 가 LLM 컨텍스트 조립까지 겸하면서 DOSI_TOKEN_BUDGET
+   *   (default 4000) cap 이 실제 retrieval 결과를 ~13 shard 로 자름
+   *   (2026-04-20 miss-patterns 진단). recall@50 측정이 recall@~13 측정으로
+   *   변질되고 있었음.
+   *
+   * 분리 목적:
+   *   - MOIM / Mungi / 벤치마크가 token budget 영향 없이 순수 ranking 을 받도록
+   *   - LLM 컨텍스트 조립은 resolveContext 유지 (prompt renderer, citations,
+   *     token budget, scene prompt 모두 필요한 의존성)
+   *   - DOSI 경계 회복: 공간 검색 = searchShards, 프롬프트 조립 = resolveContext
+   *
+   * 구현: resolveContext 의 tokenBudget 을 일시적으로 MAX 로 올려 같은 retrieval
+   *   로직(seed → scene propagation → handoffMode → rerank → finalShardHits)
+   *   을 재사용. relevantShards + lowResShards 합쳐 완전한 ranking 반환.
+   *   → resolveContext 코드 변경 0, 회귀 위험 없음.
+   *
+   * @param query         자연어 질의
+   * @param topK          반환할 shard 상한 (default 50). rerank 슬라이스에 동일 적용.
+   * @param options.includeSceneShards  scene sibling shard 추가 여부 (default true)
+   * @param options.handoffMode         scene scope 전략 (default 'gamma')
+   *
+   * @returns shards: score 내림차순, 최대 topK (또는 sibling 추가로 topK 초과 가능)
+   *          scores: shardId → 최종 score
+   *          activatedScenes: citation 에 포함된 모든 scene id (MOIM 추론 힌트)
+   *          seedScenes: BM25/vector 가 직접 hit 한 scene id (vs propagated)
+   */
+  async searchShards(
+    query: string,
+    topK: number = 50,
+    options: {
+      includeSceneShards?: boolean;
+      handoffMode?: 'all' | 'anchor' | 'beta' | 'gamma';
+    } = {}
+  ): Promise<{
+    shards: Shard[];
+    scores: Map<string, number>;
+    activatedScenes: Set<string>;
+    seedScenes: Set<string>;
+  }> {
+    const oldBudget = this.tokenBudget;
+    // MAX_SAFE_INTEGER 로 올려 budget winnowing 우회.
+    // highResMax / lowResMax 는 content preview 길이만 제한 (ranking 에 무관).
+    this.tokenBudget = Number.MAX_SAFE_INTEGER;
+    try {
+      const r = await this.resolveContext(query, topK, options);
+
+      // relevantShards (highRes) + lowResShards.shard 를 순서대로 합침.
+      //   budget=MAX 이므로 실제로는 거의 모두 highRes 에 들어감.
+      //   lowResShards 는 consolidated shard (digest 만 노출) 가 주로 차지.
+      const combined: Shard[] = [
+        ...r.relevantShards,
+        ...((r.lowResShards ?? []).map((l) => l.shard)),
+      ];
+      const seen = new Set<string>();
+      const dedup: Shard[] = [];
+      for (const s of combined) {
+        if (seen.has(s.id)) continue;
+        seen.add(s.id);
+        dedup.push(s);
+      }
+      const shards = dedup.slice(0, topK);
+
+      const scores = new Map<string, number>();
+      for (const c of r.citations ?? []) {
+        for (const s of c.shards) scores.set(s.shardId, s.score);
+      }
+
+      const activatedScenes = new Set<string>();
+      const seedScenes = new Set<string>();
+      for (const c of r.citations ?? []) {
+        activatedScenes.add(c.sceneId);
+        if (c.reason === 'seed') seedScenes.add(c.sceneId);
+      }
+
+      return { shards, scores, activatedScenes, seedScenes };
+    } finally {
+      this.tokenBudget = oldBudget;
+    }
+  }
+
   /** 하이브리드 점수 병합 가중치 — α*BM25 + (1-α)*embedding */
   private readonly ALPHA = 0.3;
 
@@ -777,6 +1024,98 @@ export class SpatialMemoryEngine {
   }
 
   /**
+   * Plan D · Post-ingest replacement pass (2026-04-19).
+   *
+   * bulkMode 인제스트는 성능상 placeBySpatialContext 를 bypass 하고 centroid+jitter
+   * 로 노드를 배치한다. 그 결과 같은 domain 노드들이 한 곳에 뭉쳐 district 분해가 안 됨.
+   *
+   * 이 메서드는 embedding 이 모두 준비된 시점(`rebuildIndex` 완료 후, `rebuildSpatial`
+   * 직전)에 호출되어, 각 노드의 chunk 텍스트로 LLM 캐시를 조회하고 placeBySpatialContext
+   * 로 x/y 를 재계산한다. LLM 재호출 없이 기존 캐시만 사용 (비용 0).
+   *
+   * 호출 순서 (benchmark/alpha):
+   *   1. bulk ingest (centroid+jitter 배치)
+   *   2. buildCrossShardEdges
+   *   3. bulkMode OFF + flushStore + rebuildBM25Sync + rebuildIndex
+   *   4. ⇢ repositionByPlanD ()  ← 이 메서드
+   *   5. rebuildSpatial (주소 재산출)
+   *
+   * DOSI_DOMAIN_INFERENCE 가 'llm' 이거나 'hybrid' 아닐 때 no-op.
+   */
+  async repositionByPlanD(): Promise<{
+    repositioned: number;
+    noCache: number;
+    failed: number;
+    totalNodes: number;
+  }> {
+    const mode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
+    if (mode === 'keyword') {
+      return { repositioned: 0, noCache: 0, failed: 0, totalNodes: 0 };
+    }
+    if (!this.embeddingReady) {
+      console.error('[dosi][repositionByPlanD] embedding 미준비 — skip');
+      return { repositioned: 0, noCache: 0, failed: 0, totalNodes: 0 };
+    }
+    const { peekSpatialContext } = await import('./domain-inferer.js');
+    const nodes = this.store.getNodes();
+    const vecs = this.embeddingIndex.getVectors();
+    // 방어적 복사 — 루프 중 배치가 갱신돼도 다음 iteration 에 반영되게.
+    const existingNodes = nodes.slice();
+    let repositioned = 0, noCache = 0, failed = 0;
+
+    for (let i = 0; i < existingNodes.length; i++) {
+      const node = existingNodes[i];
+      try {
+        // narrative 없는 노드 (legacy label-only) 는 skip — chunk 텍스트 없으면 캐시 조회 불가.
+        const text = node.narrative;
+        if (!text) { noCache++; continue; }
+        const ctx = await peekSpatialContext(text);
+        if (!ctx) { noCache++; continue; }
+        const domainId = this.domainRegistry.findDomainIdByName(ctx.city);
+        const domainCenter = domainId
+          ? this.domainRegistry.getSpatialCenter(domainId)
+          : undefined;
+        const domainSpread = domainId
+          ? this.domainRegistry.getSpatialSpread(domainId)
+          : 0.05;
+        // 자기 자신은 존재노드 리스트에서 제외 (self-anchor 방지).
+        const peers = existingNodes.filter((n) => n.id !== node.id);
+        const [x, y] = await placeBySpatialContext(
+          text,
+          ctx.city,
+          ctx.district || null,
+          null,
+          domainCenter,
+          domainSpread,
+          peers,
+          vecs
+        );
+        const clampedX = +Math.max(0.02, Math.min(0.98, x)).toFixed(3);
+        const clampedY = +Math.max(0.02, Math.min(0.98, y)).toFixed(3);
+        // 좌표 갱신 — mutable update 후 store.addNode (findIndex-dedupe 덮어쓰기).
+        node.x = clampedX;
+        node.y = clampedY;
+        this.store.addNode(node);
+        if (domainId) {
+          this.domainRegistry.attachSpatial(domainId, clampedX, clampedY);
+        }
+        repositioned++;
+      } catch (err) {
+        failed++;
+        if (process.env.DOSI_DEBUG) {
+          console.error(`[dosi][repositionByPlanD] node ${node.id} 실패:`, err);
+        }
+      }
+    }
+
+    console.error(
+      `[dosi][repositionByPlanD] total=${existingNodes.length} · ` +
+      `repositioned=${repositioned} · noCache=${noCache} · failed=${failed}`
+    );
+    return { repositioned, noCache, failed, totalNodes: existingNodes.length };
+  }
+
+  /**
    * 공간 구조 재구축 — 주소 산출 + 스트리트 발견 + 동 클러스터링.
    * rebuildIndex() 후 호출. 노드에 address, street 필드 기록.
    */
@@ -808,6 +1147,11 @@ export class SpatialMemoryEngine {
     for (const [nodeId, membership] of this.streets) {
       this.store.updateNodeStreet(nodeId, membership);
     }
+
+    // 3b. Street → MaterializedScene (P2-S4 · 2026-04-20).
+    //     LPA street label 별로 core(=street members) ∪ halo(=core 와 ≥MIN_CORE_LINK 이웃)
+    //     을 묶어 node-region 관점의 scene 으로 정착. 기존 Scene (shard-grouping) 과 병행.
+    this.materializeStreetScenes(nodes, edges);
 
     // 4. 동(Dong) centroid 벡터 구축 — 쿼리→동 매칭용 (내부 retrieval scope)
     this.dongCentroids.clear();
@@ -998,7 +1342,12 @@ export class SpatialMemoryEngine {
    *   similarity  → 시 안에서 최고 유사도 구에 편입 (threshold 없음), 없으면 신설
    *   urban_plan  → admissionThreshold 검사, 미달이면 rejectedAttempts++ 후 신설
    */
-  findOrAdmitDistrictUnit(shard: import('./types.js').Shard, anchorNodes: GraphNode[]): string | null {
+  findOrAdmitDistrictUnit(
+    shard: import('./types.js').Shard,
+    anchorNodes: GraphNode[],
+    /** Plan D — LLM 이 준 district/character 힌트 (옵션). 매칭 1차 신호 + 신규 개설 이름. */
+    llmHint?: { district?: string; character?: string }
+  ): string | null {
     if (this.districtMode === 'off') return null;
     if (anchorNodes.length === 0) return null;
 
@@ -1008,9 +1357,23 @@ export class SpatialMemoryEngine {
     const domain = [...domainFreq.entries()].sort((a, b) => b[1] - a[1])[0][0];
 
     const keywords = this._extractShardKeywords(shard, anchorNodes);
-    if (keywords.length === 0) return null;
+    if (keywords.length === 0 && !llmHint?.district) return null;
 
-    // 시(domain) 안의 기존 구 후보 중 키워드 overlap 최고
+    // Plan D · 1차 매칭: LLM district 이름이 기존 unit.llmDistrict 와 같으면 즉시 편입.
+    //   기존 코드 경로에는 영향 없음 (llmHint.district 없으면 skip).
+    const llmDistrict = llmHint?.district?.trim().toLowerCase();
+    if (llmDistrict) {
+      for (const unit of this.districtUnits.values()) {
+        if (unit.domain !== domain) continue;
+        const uLlm = (unit as unknown as { llmDistrict?: string }).llmDistrict;
+        if (uLlm && uLlm.toLowerCase() === llmDistrict) {
+          this._admitToDistrictUnit(unit, shard, keywords);
+          return unit.id;
+        }
+      }
+    }
+
+    // 2차 매칭: 시(domain) 안의 기존 구 후보 중 키워드 overlap 최고
     const candidates: Array<{ unit: import('./types.js').DistrictUnit; score: number }> = [];
     for (const unit of this.districtUnits.values()) {
       if (unit.domain !== domain) continue;
@@ -1022,28 +1385,31 @@ export class SpatialMemoryEngine {
     if (this.districtMode === 'similarity') {
       // threshold 없음 — overlap 0.05 이상이면 편입, 아니면 신설
       if (best && best.score >= 0.05) {
-        this._admitToDistrictUnit(best.unit, shard, keywords);
+        this._admitToDistrictUnit(best.unit, shard, keywords, llmHint);
         return best.unit.id;
       }
     } else {
       // urban_plan — 지구단위계획
       if (best && best.score >= best.unit.admissionThreshold) {
-        this._admitToDistrictUnit(best.unit, shard, keywords);
+        this._admitToDistrictUnit(best.unit, shard, keywords, llmHint);
         return best.unit.id;
       } else if (best) {
         best.unit.rejectedAttempts++;
       }
     }
 
-    // 편입 실패/후보 없음 → 신규 구 개설
-    return this._openNewDistrictUnit(domain, shard, keywords);
+    // 편입 실패/후보 없음 → 신규 구 개설 (LLM character/district 반영)
+    return this._openNewDistrictUnit(domain, shard, keywords, llmHint);
   }
 
-  /** shard 편입 — keyword drift + character 갱신 + stability 증가. */
+  /** shard 편입 — keyword drift + character 갱신 + stability 증가.
+   *  Plan D — llmHint.character 가 있으면 LLM 자연어 character 를 우선 보존.
+   *  기존 LLM character 가 이미 있어도 새 hint 가 있으면 덮어쓰기 (최신 정보 우선). */
   private _admitToDistrictUnit(
     unit: import('./types.js').DistrictUnit,
     shard: import('./types.js').Shard,
-    newKeywords: string[]
+    newKeywords: string[],
+    llmHint?: { district?: string; character?: string }
   ): void {
     unit.shardIds.push(shard.id);
     unit.totalShards = unit.shardIds.length;
@@ -1056,24 +1422,44 @@ export class SpatialMemoryEngine {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 10)
       .map(([k]) => k);
-    unit.character = this._buildCharacterDigest(unit.domain, unit.keywords);
+    // Plan D · character 규칙:
+    //   · hint.character 있음 → LLM 자연어 보존/갱신
+    //   · hint.character 없고 기존 character 가 LLM 형식 (한글/공백 포함) → 기존 유지
+    //   · 위 둘 다 아님 → keyword digest fallback
+    const hintChar = llmHint?.character?.trim();
+    const existingLooksLLM = unit.character && !unit.character.includes(' / ') && unit.character.length > 10;
+    if (hintChar) {
+      unit.character = hintChar;
+    } else if (!existingLooksLLM) {
+      unit.character = this._buildCharacterDigest(unit.domain, unit.keywords);
+    }
+    // LLM district 도 최신 힌트로 갱신 (같은 district 이름이 반복되면 안정화)
+    if (llmHint?.district) {
+      (unit as unknown as { llmDistrict?: string }).llmDistrict = llmHint.district;
+    }
     unit.characterStability = Math.min(1, unit.totalShards / 10);
     this.shardToDistrictUnit.set(shard.id, unit.id);
   }
 
-  /** 새 구 개설. */
+  /** 새 구 개설.
+   *  Plan D — llmHint 가 있으면 character 와 llmDistrict 를 저장 (향후 매칭용).
+   *  id 는 기존 포맷 `{domain}-gu-N` 유지. 자연어 이름은 character 로만 노출. */
   private _openNewDistrictUnit(
     domain: string,
     shard: import('./types.js').Shard,
-    keywords: string[]
+    keywords: string[],
+    llmHint?: { district?: string; character?: string }
   ): string {
     const id = `${domain}-gu-${++this._districtCounter}`;
     const now = Date.now();
     const admissionThreshold = this.districtMode === 'urban_plan' ? 0.25 : 0;
+    const character =
+      (llmHint?.character && llmHint.character.trim()) ||
+      this._buildCharacterDigest(domain, keywords);
     const unit: import('./types.js').DistrictUnit = {
       id,
       domain,
-      character: this._buildCharacterDigest(domain, keywords),
+      character,
       keywords: keywords.slice(0, 10),
       shardIds: [shard.id],
       totalShards: 1,
@@ -1083,6 +1469,11 @@ export class SpatialMemoryEngine {
       rejectedAttempts: 0,
       admissionThreshold,
     };
+    // Plan D — LLM 이 준 district 자연어 이름을 unit 에 저장 (향후 동일 이름 청크 즉시 매칭용).
+    //   types.ts 의 DistrictUnit 에 필드 추가 없이 동적 프로퍼티로 append (원칙 4 존중).
+    if (llmHint?.district) {
+      (unit as unknown as { llmDistrict?: string }).llmDistrict = llmHint.district;
+    }
     this.districtUnits.set(id, unit);
     this.shardToDistrictUnit.set(shard.id, id);
     return id;
@@ -1273,6 +1664,108 @@ export class SpatialMemoryEngine {
     return this.sceneAnchorShards.get(sceneId) ?? [];
   }
 
+  /**
+   * Street → MaterializedScene 재료화 (P2-S4 · 2026-04-20).
+   *
+   * rebuildSpatial 에서 discoverStreets 직후 호출.
+   *   - core       = 같은 LPA street label 을 가진 노드 집합 (street.ts discoverStreets 결과)
+   *   - halo       = core 와 ≥MIN_CORE_LINK 개 edge 를 공유한 1-hop 이웃
+   *                  (단 한 엣지로 들어온 무관 노드는 제외 — 자기장 응집 검사)
+   *   - shardIds   = core ∪ halo 가 걸친 shard id 집합
+   *
+   * 환경변수:
+   *   DOSI_SCENE_MIN_STREET     : 이 size 이상 street 만 materialize (default 3)
+   *   DOSI_SCENE_MIN_CORE_LINK  : halo 흡수 기준 — core 와 최소 edge 수 (default 2)
+   *
+   * 프로토타입 실증:
+   *   1k/66 shards/59 streets → 약 15-25 scene, core 3-79 / halo 0-40.
+   *   P2-S5 에서 retrieval 엔드포인트로 사용 A/B 예정.
+   */
+  materializeStreetScenes(
+    nodes: ReadonlyArray<GraphNode>,
+    edges: ReadonlyArray<import('./types.js').GraphEdge>,
+  ): void {
+    this.streetScenes.clear();
+    if (!this.streets) return;
+    const MIN_STREET = parseInt(process.env.DOSI_SCENE_MIN_STREET ?? '3', 10);
+    const MIN_CORE_LINK = parseInt(process.env.DOSI_SCENE_MIN_CORE_LINK ?? '2', 10);
+
+    // 인접 리스트 (street.ts 재사용)
+    const adj = buildAdjSet(edges);
+
+    // street label → member node ids
+    const byStreet = new Map<string, string[]>();
+    for (const [nid, membership] of this.streets) {
+      const arr = byStreet.get(membership.street);
+      if (arr) arr.push(nid);
+      else byStreet.set(membership.street, [nid]);
+    }
+
+    // node → shard 매핑
+    const nodeShard = new Map<string, string | undefined>();
+    for (const n of nodes) nodeShard.set(n.id, n.sourceShardId);
+
+    let matCount = 0;
+    let sumCore = 0, sumHalo = 0, sumShards = 0;
+    for (const [lbl, members] of byStreet) {
+      if (members.length < MIN_STREET) continue;
+      const coreSet = new Set(members);
+      // candidate halo — core 와 link-count 집계
+      const candidateLinks = new Map<string, number>();
+      for (const m of members) {
+        const nb = adj.get(m);
+        if (!nb) continue;
+        for (const n of nb) {
+          if (coreSet.has(n)) continue;
+          candidateLinks.set(n, (candidateLinks.get(n) ?? 0) + 1);
+        }
+      }
+      const haloSet = new Set<string>();
+      for (const [n, cnt] of candidateLinks) {
+        if (cnt >= MIN_CORE_LINK) haloSet.add(n);
+      }
+      // shard 집합 = core ∪ halo 가 걸친 distinct shard
+      const shardIds = new Set<string>();
+      for (const n of coreSet) {
+        const s = nodeShard.get(n);
+        if (s) shardIds.add(s);
+      }
+      for (const n of haloSet) {
+        const s = nodeShard.get(n);
+        if (s) shardIds.add(s);
+      }
+      this.streetScenes.set(lbl, {
+        streetLabel: lbl,
+        coreNodes: coreSet,
+        haloNodes: haloSet,
+        shardIds,
+      });
+      matCount++;
+      sumCore += coreSet.size;
+      sumHalo += haloSet.size;
+      sumShards += shardIds.size;
+    }
+
+    if (matCount > 0) {
+      console.error(
+        `[dosi] street scenes materialized: ${matCount} (min_street=${MIN_STREET}, min_core_link=${MIN_CORE_LINK}) · ` +
+        `avg core=${(sumCore / matCount).toFixed(1)}, halo=${(sumHalo / matCount).toFixed(1)}, shards=${(sumShards / matCount).toFixed(1)}`
+      );
+    } else {
+      console.error(`[dosi] street scenes materialized: 0 (streets too small / no data)`);
+    }
+  }
+
+  /** MaterializedScene 조회 (by street label). 없으면 undefined. */
+  getStreetScene(streetLabel: string): MaterializedScene | undefined {
+    return this.streetScenes.get(streetLabel);
+  }
+
+  /** 전체 MaterializedScene 목록 (진단용). */
+  getAllStreetScenes(): MaterializedScene[] {
+    return Array.from(this.streetScenes.values());
+  }
+
   /** scene 에서 N-hop 인접 scene id 집합 얻기 (self 제외). */
   private _getAdjacentScenes(sceneIds: Iterable<string>, maxHops: number): Set<string> {
     const result = new Set<string>();
@@ -1343,7 +1836,10 @@ export class SpatialMemoryEngine {
     const rewriterName = this.queryRewriter.name;
     let seedCandidates: Array<{ shardId: string; anchorNodeIds: string[]; score: number }>;
     if (rewriterName === 'identity') {
-      // Fast path — Phase II 와 동일한 직접 호출 (await 중간 단계 제거).
+      // Fast path — identity rewriter 일 때 rewrite() 호출 skip.
+      // 2026-04-19 맥락: "async await 타이밍이 1 Q 회귀 유발" 가설 검증 목적 추가.
+      //   Mac 실측에서 가설 기각 (fast path 적용 후에도 hit@5 88.3% 유지).
+      //   코드는 유지 — identity 경로에서 1 microtask 절약 (무해 · 성능 최적화만).
       seedCandidates = await this.searchShardsOnly(query, topK * 3);
     } else {
       const queryVariants = await this.queryRewriter.rewrite(query);
@@ -1561,18 +2057,25 @@ export class SpatialMemoryEngine {
     const hasSpatial = this.shardToStreet.size > 0;
     const now = Date.now();
 
+    // B1 (2026-04-19) · 축별 on/off — 각 bonus 가 총 bonus 에 기여한 만큼 개별 추적.
+    //   rerankBonusByAxis[축] = accumulated bonus 전수합. 세션 종료 시 디버깅 / Mac 측정용.
+    //   각 축의 env DOSI_RERANK_* ('off' 로 disable) 로 격리 실험 가능.
     const reranked = candidateShards.map((hit) => {
       const shard = shardMap.get(hit.shardId);
       let bonus = 0;
 
-      // 축 1: 공간 coherence (기존)
-      if (hasSpatial) {
+      // 축 1: 공간 coherence (street) — hasSpatial 전제
+      if (this.rerankCoherenceOn && hasSpatial) {
         const st = this.shardToStreet.get(hit.shardId);
-        const city = this.shardToDomain.get(hit.shardId);
         if (st) {
           const density = effectiveStreetCount.get(st) ?? 0;
           if (density >= 2) bonus += Math.min(density / candidateShards.length, 0.3) * 0.5;
         }
+      }
+
+      // 축 1b: city (domain) coherence — 독립 스위치
+      if (this.rerankCityOn && hasSpatial) {
+        const city = this.shardToDomain.get(hit.shardId);
         if (city) {
           const cityDensity = cityCount.get(city) ?? 0;
           if (cityDensity >= 3) bonus += Math.min(cityDensity / candidateShards.length, 0.3) * 0.2;
@@ -1580,15 +2083,17 @@ export class SpatialMemoryEngine {
       }
 
       // 축 2: ancestry — descendant가 많은 shard = 근본 맥락 (앵커)
-      const descCount = dagDescendants.get(hit.shardId) ?? 0;
-      if (descCount > 0) {
-        // log 정규화: 1→0.33, 3→0.53, 7→0.67, 15→0.78
-        const ancestryScore = Math.min(1, Math.log2(descCount + 1) / 4);
-        bonus += ancestryScore * 0.15; // 가중 0.15
+      if (this.rerankAncestryOn) {
+        const descCount = dagDescendants.get(hit.shardId) ?? 0;
+        if (descCount > 0) {
+          // log 정규화: 1→0.33, 3→0.53, 7→0.67, 15→0.78
+          const ancestryScore = Math.min(1, Math.log2(descCount + 1) / 4);
+          bonus += ancestryScore * 0.15; // 가중 0.15
+        }
       }
 
       // 축 3: recency — 최근 shard일수록 bonus (지수 감쇠, 반감기 24시간)
-      if (shard) {
+      if (this.rerankRecencyOn && shard) {
         const ageMs = Math.max(0, now - shard.createdAt);
         const halfLifeMs = 24 * 60 * 60 * 1000; // 24시간
         const recencyScore = Math.exp(-0.693 * ageMs / halfLifeMs);
@@ -1597,7 +2102,7 @@ export class SpatialMemoryEngine {
 
       // 축 4: scene 소속 — 같은 scene의 shard가 많이 검색됐으면 맥락 수렴.
       //   O(N²) — Phase II γ 검증된 원본 코드. P1 최적화 rollback (2026-04-18).
-      if (shard) {
+      if (this.rerankSceneOn && shard) {
         const sceneIds = shard.anchorSceneIds ?? [];
         for (const scId of sceneIds) {
           let sceneHitCount = 0;
@@ -2855,38 +3360,77 @@ export class SpatialMemoryEngine {
   }
 
   /**
-   * shard에 맞는 scene을 찾거나 새로 만든다.
+   * shard에 맞는 scene을 찾거나 새로 만든다 (2026-04-20 P1'-A · 재설계).
    *
-   * 매칭 기준:
-   *   1. 같은 거리(street)에 속한 기존 scene이 있으면 연결
-   *   2. 최근 scene 중 쿼리 유사도가 높은 게 있으면 연결
-   *   3. 없으면 새 scene 생성
+   * 매칭 정책:
+   *   1. query + content.head 를 tokenize → extended stopword 제거 → "topic tokens"
+   *   2. topic tokens < minTokens 이면 기존 scene 매칭 skip (→ 새 scene)
+   *   3. 각 기존 scene 마다:
+   *        · shardIds.length >= maxShards 이면 skip (cap)
+   *        · scene.summary 의 topic tokens 추출
+   *        · score = overlap / query.topicTokens.length  (recall over query)
+   *        · score >= threshold 이면 후보
+   *      가장 높은 score 의 scene 선택.
+   *   4. 매칭 실패 시 새 scene 생성 (summary = 원본 query).
+   *
+   * env:
+   *   DOSI_SCENE_MERGE_THRESHOLD (default 0.5)
+   *   DOSI_SCENE_MERGE_MAX_SHARDS (default 30)
+   *   DOSI_SCENE_MERGE_MIN_TOKENS (default 3)
+   *   DOSI_SCENE_MERGE_STOP=off   → legacy 0.3 + no stopword (back-compat)
    */
   private findOrCreateScene(content: string, query: string, shardId: string): string[] {
     const scenes = this.store.getScenes();
     const matched: string[] = [];
 
-    // 전략 1: BM25로 기존 scene summary 매칭
-    const queryTokens = this.tokenize(query + ' ' + content.slice(0, 200));
-    let bestScene: Scene | null = null;
-    let bestScore = 0;
-
-    for (const scene of scenes) {
-      const sceneTokens = new Set(this.tokenize(scene.summary));
-      let overlap = 0;
-      for (const t of queryTokens) {
-        if (sceneTokens.has(t)) overlap++;
+    // Legacy mode — 기존 동작 그대로 유지 (AB 비교·rollback 용)
+    if (!this.sceneMergeStopOn) {
+      const queryTokens = this.tokenize(query + ' ' + content.slice(0, 200));
+      let bestScene: Scene | null = null;
+      let bestScore = 0;
+      for (const scene of scenes) {
+        const sceneTokens = new Set(this.tokenize(scene.summary));
+        let overlap = 0;
+        for (const t of queryTokens) if (sceneTokens.has(t)) overlap++;
+        const score = queryTokens.length > 0 ? overlap / queryTokens.length : 0;
+        if (score > bestScore && score > 0.3) {
+          bestScore = score;
+          bestScene = scene;
+        }
       }
-      const score = queryTokens.length > 0 ? overlap / queryTokens.length : 0;
-      if (score > bestScore && score > 0.3) {
-        bestScore = score;
-        bestScene = scene;
+      if (bestScene) {
+        matched.push(bestScene.id);
+        return matched;
       }
-    }
+    } else {
+      // ── New mode (P1'-A) ────────────────────────────────
+      const queryTopicTokens = this.extractTopicTokens(
+        query + ' ' + content.slice(0, 200)
+      );
 
-    if (bestScene) {
-      matched.push(bestScene.id);
-      return matched;
+      // 유효 토픽 토큰이 너무 적으면 무조건 새 scene — "I'm, looking, for..." 만 남은 경우.
+      if (queryTopicTokens.size >= this.sceneMergeMinTokens) {
+        let bestScene: Scene | null = null;
+        let bestScore = 0;
+        for (const scene of scenes) {
+          if (scene.shardIds.length >= this.sceneMergeMaxShards) continue;
+          const sceneTopicTokens = this.extractTopicTokens(scene.summary);
+          if (sceneTopicTokens.size === 0) continue;
+          let overlap = 0;
+          for (const t of queryTopicTokens) {
+            if (sceneTopicTokens.has(t)) overlap++;
+          }
+          const score = overlap / queryTopicTokens.size;
+          if (score >= this.sceneMergeThreshold && score > bestScore) {
+            bestScore = score;
+            bestScene = scene;
+          }
+        }
+        if (bestScene) {
+          matched.push(bestScene.id);
+          return matched;
+        }
+      }
     }
 
     // 전략 2: 새 scene 생성
@@ -2895,6 +3439,7 @@ export class SpatialMemoryEngine {
       : content.slice(0, 120);
 
     // 거리/구 추론 (shardToStreet, shardToDomain에서 - 아직 매핑 전이면 빈 값)
+    // ⚠️  P1'-A 시점에는 이 맵이 비어있음 (rebuildSpatial 이전). P1'-B 에서 사후 주입.
     const street = this.shardToStreet.get(shardId);
     const district = this.shardToDomain.get(shardId);
 
@@ -2913,6 +3458,18 @@ export class SpatialMemoryEngine {
     matched.push(newScene.id);
 
     return matched;
+  }
+
+  /** stopword 제거 후 남은 고유 토픽 토큰 집합. scene merge 결정 전용. */
+  private extractTopicTokens(text: string): Set<string> {
+    const out = new Set<string>();
+    for (const t of this.tokenize(text)) {
+      if (SpatialMemoryEngine.SCENE_MERGE_STOPWORDS.has(t)) continue;
+      if (/^\d+$/.test(t)) continue;           // 순수 숫자 제외 (연·월·일 은 topic signal 약함)
+      if (t.length < 3) continue;               // 짧은 noise 제거 ("ok", "hi" 등)
+      out.add(t);
+    }
+    return out;
   }
 
   /** 단순 토크나이저 (BM25와 동일 로직 재사용) */
@@ -2962,35 +3519,99 @@ export class SpatialMemoryEngine {
       return { shard, chunkNodeIds: [] };
     }
 
+    // 1.5 Plan D (2026-04-19) — chunk 단위 SpatialContext 결정 + 공간 주도 배치.
+    //   Plan C v2 계승: chunk 마다 LLM 1-shot 호출 (캐시로 반복 무료).
+    //   확장: 시 이름뿐 아니라 {city, district, character} 까지 받음 → placement 에
+    //         city 영역 + district 방향 힌트 전달, DistrictUnit.character 에 주입.
+    //   Scene 은 LLM 이 이름 짓지 않음 — edge + 자기장 계산 결과 (Plan E).
+    //   default 'keyword' 는 chunk.domain (기존 chunkWithEmbedding 결과) 그대로.
+    const domainMode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
+    // 각 chunk 의 LLM 맥락 — 병렬 수집, index 정렬 유지.
+    const chunkContexts: Array<SpatialContext | null> = new Array(chunks.length).fill(null);
+    if (domainMode !== 'keyword') {
+      const contextResults = await Promise.all(
+        chunks.map((chunk) =>
+          inferSpatialContext(chunk.text).catch(() => null)
+        )
+      );
+      for (let i = 0; i < chunks.length; i++) {
+        const ctx = contextResults[i];
+        if (ctx && ctx.city && ctx.city !== 'general') {
+          chunks[i].domain = ctx.city;
+          chunkContexts[i] = ctx;
+        }
+      }
+      if (process.env.DOSI_DEBUG) {
+        const preview = chunkContexts
+          .map((c, i) => (c ? `[${i}] ${c.city}/${c.district}` : `[${i}] keyword(${chunks[i].domain})`))
+          .join(' · ');
+        console.error(`[dosi-domain] chunks: ${preview}`);
+      }
+    }
+
     // 2. shard 생성 (원본 보존)
     const shardId = `shard-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const recent = this.store.getRecentShards(3);
 
     // 3. 각 청크 → GraphNode
+    //    existingNodes: 인제스트 중 "현재까지 배치된 노드" 로컬 뷰.
+    //    ⚠ store.getNodes() 는 내부 배열 레퍼런스를 반환. 여기서 push 하면 store 에 이중으로
+    //    들어가므로 slice() 로 방어적 복사 (2026-04-19 Plan D 검증 중 발견된 2x 중복 버그 수정).
     const chunkNodeIds: string[] = [];
-    const existingNodes = this.store.getNodes();
+    const existingNodes = this.store.getNodes().slice();
 
-    for (const chunk of chunks) {
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const chunk = chunks[cIdx];
       const nodeId = `dust-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       // Node label: stopword 제거 + content word 상위 추출 (Phase 1 cleanup).
       // BM25 인덱싱 + cross-shard 엣지 판정 + memberNodeLabels 해석에 모두 쓰임.
       const label = extractNodeLabel(chunk.text);
+      // chunk.domain 은 chunker 의 keyword inferDomain 또는 Plan D 에서 LLM 으로
+      // 덮어씌워진 값. 어느 쪽이든 chunk 자체 단위로 결정됨 (공간 분산 보존).
       const domain = chunk.domain;
+      const ctx = chunkContexts[cIdx]; // SpatialContext | null (llm 모드 아니면 null)
 
-      // 좌표 배치 — embedding 기반 (bulkMode에선 embedding 호출 생략, 도메인 centroid fallback)
+      // 1) DomainRegistry 에 등록 — city 영역 중심 획득.
+      //    LLM 모드에서만 실행 (keyword 모드는 기존 경로 유지, registry 무관).
+      let domainCenter: [number, number] | undefined;
+      let domainSpread = 0.05;
+      if (ctx && domainMode !== 'keyword') {
+        try {
+          const emb = await embed(chunk.text.slice(0, 600));
+          const result = this.domainRegistry.assign(emb, ctx.city);
+          domainCenter = this.domainRegistry.getSpatialCenter(result.domainId);
+          domainSpread = this.domainRegistry.getSpatialSpread(result.domainId);
+          // attachSpatial 은 좌표 결정 후 호출 (뒤)
+          (chunk as unknown as { _domainId?: string })._domainId = result.domainId;
+        } catch {
+          // registry 실패 → 기존 경로로 fallback
+        }
+      }
+
+      // 2) 좌표 배치 — 모드별 분기.
       let x = 0.5, y = 0.5;
       if (this._bulkMode) {
-        // 빠른 경로: 도메인 centroid + jitter (인제스트 후 필요 시 rebuildSpatial이 주소 재산출)
+        // 빠른 경로: 도메인 centroid + jitter (인제스트 후 rebuildSpatial이 주소 재산출)
         const domainNodes = existingNodes.filter((n) => n.domain === domain);
         if (domainNodes.length > 0) {
           x = domainNodes.reduce((s, n) => s + n.x, 0) / domainNodes.length + (Math.random() - 0.5) * 0.06;
           y = domainNodes.reduce((s, n) => s + n.y, 0) / domainNodes.length + (Math.random() - 0.5) * 0.06;
+        } else if (domainCenter) {
+          x = domainCenter[0] + (Math.random() - 0.5) * 0.06;
+          y = domainCenter[1] + (Math.random() - 0.5) * 0.06;
         }
-      } else {
+      } else if (ctx && domainMode !== 'keyword') {
+        // Plan D: LLM 맥락 주도 배치 — 시 영역 → 구 방향 → cosine 근접.
+        //   resolvedDistrictId 는 findOrAdmitDistrictUnit 전 단계라 null.
+        //   (향후 개선: 같은 shard 내 동일 llmDistrict 청크 간 즉석 매핑 가능.)
         try {
-          [x, y] = await placeByEmbedding(
+          [x, y] = await placeBySpatialContext(
             chunk.text,
-            domain,
+            ctx.city,
+            ctx.district || null,
+            null,
+            domainCenter,
+            domainSpread,
             existingNodes,
             this.embeddingIndex.getVectors()
           );
@@ -3000,8 +3621,35 @@ export class SpatialMemoryEngine {
           if (domainNodes.length > 0) {
             x = domainNodes.reduce((s, n) => s + n.x, 0) / domainNodes.length + (Math.random() - 0.5) * 0.06;
             y = domainNodes.reduce((s, n) => s + n.y, 0) / domainNodes.length + (Math.random() - 0.5) * 0.06;
+          } else if (domainCenter) {
+            x = domainCenter[0] + (Math.random() - 0.5) * 0.06;
+            y = domainCenter[1] + (Math.random() - 0.5) * 0.06;
           }
         }
+      } else {
+        // keyword 모드 — 기존 경로 유지.
+        try {
+          [x, y] = await placeByEmbedding(
+            chunk.text,
+            domain,
+            existingNodes,
+            this.embeddingIndex.getVectors()
+          );
+        } catch {
+          const domainNodes = existingNodes.filter((n) => n.domain === domain);
+          if (domainNodes.length > 0) {
+            x = domainNodes.reduce((s, n) => s + n.x, 0) / domainNodes.length + (Math.random() - 0.5) * 0.06;
+            y = domainNodes.reduce((s, n) => s + n.y, 0) / domainNodes.length + (Math.random() - 0.5) * 0.06;
+          }
+        }
+      }
+
+      // 3) DomainRegistry 좌표 누적 — 도메인 영역이 점차 실제 분포로 조정되도록.
+      const domainIdOnChunk = (chunk as unknown as { _domainId?: string })._domainId;
+      if (domainIdOnChunk) {
+        const cx = +Math.max(0.02, Math.min(0.98, x));
+        const cy = +Math.max(0.02, Math.min(0.98, y));
+        this.domainRegistry.attachSpatial(domainIdOnChunk, cx, cy);
       }
 
       const node: GraphNode = {
@@ -3051,7 +3699,7 @@ export class SpatialMemoryEngine {
       }
     }
 
-    // 5. 도메인 자동 등록
+    // 5. 도메인 자동 등록 — chunk 마다 (자연스레 다양한 domain 가능).
     const domains = this.store.getDomains();
     for (const chunk of chunks) {
       if (!domains[chunk.domain]) {
@@ -3081,16 +3729,32 @@ export class SpatialMemoryEngine {
     };
     this.store.addShard(shard);
 
-    // 7.5 DistrictRegistry 훅 (2026-04-18 Phase I) — 저장 시점 능동 배정.
+    // 7.5 DistrictRegistry 훅 (2026-04-18 Phase I · Plan D 2026-04-19) — 저장 시점 능동 배정.
     //      mode='off' 면 no-op. 그 외엔 시(domain) 안 구(DistrictUnit) 결정 후
     //      anchor 노드들의 address.districtId 를 일괄 갱신.
+    //   Plan D 확장: LLM 이 준 district/character 힌트를 전달 → 같은 district 이름
+    //      반복 시 동일 DistrictUnit 으로 흡수되고, 신규 개설 시 character 가 자연어.
     if (this.districtMode !== 'off') {
       const anchorNodes: GraphNode[] = [];
       for (const nid of chunkNodeIds) {
         const n = this.store.getNode(nid);
         if (n) anchorNodes.push(n);
       }
-      const districtId = this.findOrAdmitDistrictUnit(shard, anchorNodes);
+      // LLM 힌트 = shard 내 가장 많이 나온 district 이름 + 해당 character.
+      //   keyword 모드 / null context 면 undefined (기존 경로).
+      let llmHint: { district?: string; character?: string } | undefined;
+      const districtFreq = new Map<string, { count: number; character: string }>();
+      for (const c of chunkContexts) {
+        if (!c || !c.district || c.district === 'general') continue;
+        const cur = districtFreq.get(c.district);
+        if (cur) cur.count++;
+        else districtFreq.set(c.district, { count: 1, character: c.character });
+      }
+      if (districtFreq.size > 0) {
+        const top = [...districtFreq.entries()].sort((a, b) => b[1].count - a[1].count)[0];
+        llmHint = { district: top[0], character: top[1].character };
+      }
+      const districtId = this.findOrAdmitDistrictUnit(shard, anchorNodes, llmHint);
       if (districtId) {
         for (const n of anchorNodes) {
           const addr = n.address ?? { domain: n.domain };
@@ -3143,10 +3807,21 @@ export class SpatialMemoryEngine {
     const t0 = Date.now();
     const nodes = this.store.getNodes();
     // 튜닝 가능 threshold (환경변수로 실험):
-    //   DOSI_CROSS_EDGE_WORD_LEN   : 단어 최소 길이 (default 3)
-    //   DOSI_CROSS_EDGE_MIN_BUCKET : 한 word 버킷에 최소 몇 개 노드가 있어야 엣지 생성 (default 2)
+    //   DOSI_CROSS_EDGE_WORD_LEN       : 단어 최소 길이 (default 3)
+    //   DOSI_CROSS_EDGE_MIN_BUCKET     : 한 word 버킷에 최소 몇 개 노드가 있어야 엣지 생성 (default 2)
+    //   DOSI_CROSS_EDGE_SHARD_CAP_RATIO: shard-DF ceiling — 단어가 전체 shard 중 > ratio 에 퍼져있으면 filler drop (default 0.20)
+    //   DOSI_CROSS_EDGE_MIN_SHARED     : 두 노드가 공유해야 하는 생존-단어 수 (default 2) — 우연한 한 단어 겹침만으론 엣지 생성 안 함
+    //
+    // 2026-04-20 (P2-S2 · S6): shard-DF 기반 filler cap + min_shared 도입.
+    //   기존 node-DF cap(0.5%) 은 N 에 따라 topic 단어까지 잘라 scale robust 하지 않았다.
+    //   (N=5462에선 잘 작동했으나 N=1239 에선 "music"/"coffee" 같은 토픽 단어 drop)
+    //   shard-DF ≥ 20% → "many shards 에 퍼진 단어" 만 정확히 filler 로 판정.
+    //   실측: "some"=83% / "help"=56% drop, "music"=12% / "app"=17% 유지.
     const MIN_WORD_LEN = parseInt(process.env.DOSI_CROSS_EDGE_WORD_LEN ?? '3', 10);
     const MIN_BUCKET = parseInt(process.env.DOSI_CROSS_EDGE_MIN_BUCKET ?? '2', 10);
+    const SHARD_CAP_RATIO = parseFloat(process.env.DOSI_CROSS_EDGE_SHARD_CAP_RATIO ?? '0.20');
+    const MIN_SHARED = parseInt(process.env.DOSI_CROSS_EDGE_MIN_SHARED ?? '2', 10);
+
     // word → set of node ids (라벨 단어 인버티드 인덱스)
     const wordIndex = new Map<string, Set<string>>();
     for (const node of nodes) {
@@ -3162,6 +3837,45 @@ export class SpatialMemoryEngine {
     const nodeShard = new Map<string, string | undefined>();
     for (const n of nodes) nodeShard.set(n.id, n.sourceShardId);
 
+    // 전체 shard 수 (shard-DF cap 기준)
+    const allShardIds = new Set<string>();
+    for (const sid of nodeShard.values()) {
+      if (sid) allShardIds.add(sid);
+    }
+    const SHARD_CAP = SHARD_CAP_RATIO > 0
+      ? Math.max(2, Math.ceil(allShardIds.size * SHARD_CAP_RATIO))
+      : Number.POSITIVE_INFINITY;
+
+    // shard-DF cap — 한 단어가 퍼진 shard 수가 cap 이상이면 filler drop
+    // + min_bucket floor — bucket 에 최소 노드 수 이하도 drop
+    const survivedWords = new Set<string>();
+    for (const [w, bucket] of wordIndex) {
+      if (bucket.size < MIN_BUCKET) continue;
+      // bucket 의 distinct shard 수
+      const shardSet = new Set<string>();
+      for (const nid of bucket) {
+        const sid = nodeShard.get(nid);
+        if (sid) shardSet.add(sid);
+      }
+      if (shardSet.size >= SHARD_CAP) continue; // filler
+      survivedWords.add(w);
+    }
+
+    // 각 노드별 "생존 단어 집합" 사전 계산 — min_shared 교집합 계산용
+    // (bucket 에서 역으로 node→words 만듦, O(total_cap_pairs))
+    const nodeSurvivedWords = new Map<string, Set<string>>();
+    if (MIN_SHARED > 1) {
+      for (const w of survivedWords) {
+        const bucket = wordIndex.get(w);
+        if (!bucket) continue;
+        for (const nid of bucket) {
+          let s = nodeSurvivedWords.get(nid);
+          if (!s) { s = new Set(); nodeSurvivedWords.set(nid, s); }
+          s.add(w);
+        }
+      }
+    }
+
     // 기존 엣지 집합 (중복 방지)
     const existingEdgeKeys = new Set<string>();
     for (const e of this.store.getEdges()) {
@@ -3170,13 +3884,16 @@ export class SpatialMemoryEngine {
     }
 
     let edgesAdded = 0;
+    let droppedByCap = 0;
+    let droppedBySharedTotal = 0;
     // 각 word 버킷 내 쌍쌍 — cross-shard 쌍만 엣지
-    for (const [_, bucket] of wordIndex) {
-      if (bucket.size < MIN_BUCKET) continue;
+    for (const w of survivedWords) {
+      const bucket = wordIndex.get(w)!;
       const arr = Array.from(bucket);
       for (let i = 0; i < arr.length; i++) {
         const aId = arr[i];
         const aShard = nodeShard.get(aId);
+        const aWords = MIN_SHARED > 1 ? nodeSurvivedWords.get(aId) : null;
         for (let j = i + 1; j < arr.length; j++) {
           const bId = arr[j];
           const bShard = nodeShard.get(bId);
@@ -3184,12 +3901,43 @@ export class SpatialMemoryEngine {
           if (aShard && bShard && aShard === bShard) continue;
           const key = `${aId}|${bId}`;
           if (existingEdgeKeys.has(key)) continue;
-          this.store.addEdge({ source: aId, target: bId, weight: 0.5 });
+
+          // min_shared 교집합 조건 + shared count 기반 weight 계산
+          //   A(linear raw) 공식 채택 — P2-S2b 실증:
+          //     w = min(1.0, 0.3 + 0.15 * (shared - MIN_SHARED))
+          //   shared=2 → 0.30, 3 → 0.45, 4 → 0.60, 5 → 0.75, 6 → 0.90, 7+ → 1.00
+          //   within-shard(=1.0) 가 대개 지배적이되, 강한 cross bridge 는 경쟁 가능.
+          let weight = 0.5;
+          if (MIN_SHARED > 1 && aWords) {
+            const bWords = nodeSurvivedWords.get(bId);
+            if (!bWords) { droppedBySharedTotal++; continue; }
+            let shared = 0;
+            for (const ww of aWords) {
+              if (bWords.has(ww)) shared++;
+            }
+            if (shared < MIN_SHARED) { droppedBySharedTotal++; continue; }
+            weight = Math.min(1.0, 0.3 + 0.15 * (shared - MIN_SHARED));
+          }
+
+          this.store.addEdge({ source: aId, target: bId, weight });
           existingEdgeKeys.add(key);
           existingEdgeKeys.add(`${bId}|${aId}`);
           edgesAdded++;
         }
       }
+    }
+    // filler bucket 몇 개 drop 됐는지 (진단용) — shard-DF cap 기준 재계산
+    for (const [, bucket] of wordIndex) {
+      if (bucket.size < MIN_BUCKET) continue;
+      const shardSet = new Set<string>();
+      for (const nid of bucket) {
+        const sid = nodeShard.get(nid);
+        if (sid) shardSet.add(sid);
+      }
+      if (shardSet.size >= SHARD_CAP) droppedByCap++;
+    }
+    if (droppedByCap > 0 || droppedBySharedTotal > 0) {
+      console.error(`[buildCrossShardEdges] dropped buckets (shard-DF≥${SHARD_CAP}/${allShardIds.size}): ${droppedByCap} · pairs dropped (shared<${MIN_SHARED}): ${droppedBySharedTotal}`);
     }
     return { edgesAdded, elapsedMs: Date.now() - t0 };
   }
