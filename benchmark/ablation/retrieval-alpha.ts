@@ -42,7 +42,7 @@ function sessionToStorable(session: SessionRecord): { content: string; query: st
 
 export async function createAlphaRetriever(
   engine: SpatialMemoryEngine,
-  opts: { name?: string; handoffMode?: 'all' | 'anchor' | 'beta' | 'gamma' } = {}
+  opts: { name?: string; handoffMode?: 'all' | 'anchor' | 'beta' | 'gamma' | 'street' } = {}
 ): Promise<Retriever> {
   const handoffMode = opts.handoffMode ?? 'all';
   // sessionId → 그 세션이 만들어낸 shard id 리스트
@@ -117,6 +117,22 @@ export async function createAlphaRetriever(
       const r0 = Date.now();
       await engine.rebuildIndex();
       console.error(`  [alpha] rebuildIndex 완료 (${((Date.now() - r0) / 1000).toFixed(1)}s)`);
+      // 4.5) Plan D · Post-ingest replacement pass (2026-04-19)
+      //      bulkMode 인제스트가 centroid+jitter 로만 배치한 것을
+      //      rebuildSpatial 전에 placeBySpatialContext 로 재배치.
+      //      DOSI_DOMAIN_INFERENCE!='keyword' 일 때만 실제 작업 수행.
+      //      LLM 재호출 없이 인제스트 중 채워진 캐시만 사용 → 비용 0.
+      const mode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
+      if (mode !== 'keyword') {
+        console.error(`  [alpha] repositionByPlanD 시작 (mode=${mode})`);
+        const rp0 = Date.now();
+        const rpRes = await engine.repositionByPlanD();
+        console.error(
+          `  [alpha] repositionByPlanD 완료 · ${rpRes.repositioned}/${rpRes.totalNodes} 재배치 · ` +
+          `noCache=${rpRes.noCache} · failed=${rpRes.failed} · ` +
+          `${((Date.now() - rp0) / 1000).toFixed(1)}s`
+        );
+      }
       // 5) 공간 구조 재구축 (주소·street·자기장)
       console.error(`  [alpha] rebuildSpatial 시작`);
       const r1 = Date.now();

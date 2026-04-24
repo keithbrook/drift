@@ -62,13 +62,36 @@ run_smoke() {
 
 run_retrieval() {
   echo
-  echo "══ 3. Retrieval quality (γ thesis · handoff sweep) ════"
+  echo "══ 3. Retrieval quality (γ thesis · handoff sweep · embedding 교체) ════"
   echo "    60Q LongMemEval oracle_50, embedding 포함"
   echo
-  echo "    🎯 Phase II baseline (15:19 Mac): hit@1 71.7 · hit@5 90.0 · MRR 0.7867 (γ)"
-  echo "       async 타이밍 가설 검증 — 이 수치 재현되면 원인 확정"
+  echo "    🎯 baseline (MiniLM-L6-v2, 384 dim): hit@5 88.3 · MRR 0.776 (γ)"
+  echo "    🎯 목표 (BGE-M3, 1024 dim): hit@5 92-94 · MRR +0.05 기대"
   echo
-  echo "--- 3a. all vs gamma (γ 재현) ---"
+  echo "--- 3a. MiniLM baseline (384 dim · 2021) ---"
+  DOSI_EMBEDDING_MODEL=Xenova/all-MiniLM-L6-v2 npx tsx benchmark/ablation/diagnose-retrieval-quality.ts \
+    --sample --topk 5 --modes off --handoff all,gamma \
+    2>&1 | grep -E "전체 집계|mode · sp|off·off|embedding 모델" | tail -8
+
+  echo
+  echo "--- 3b. BGE-base-en-v1.5 (768 dim · default) ---"
+  DOSI_EMBEDDING_MODEL=Xenova/bge-base-en-v1.5 npx tsx benchmark/ablation/diagnose-retrieval-quality.ts \
+    --sample --topk 5 --modes off --handoff all,gamma \
+    2>&1 | grep -E "전체 집계|mode · sp|off·off|embedding 모델" | tail -8
+
+  echo
+  echo "--- 3c. BGE-large-en-v1.5 (1024 dim · 영어 최강) ---"
+  DOSI_EMBEDDING_MODEL=Xenova/bge-large-en-v1.5 npx tsx benchmark/ablation/diagnose-retrieval-quality.ts \
+    --sample --topk 5 --modes off --handoff all,gamma \
+    2>&1 | grep -E "전체 집계|mode · sp|off·off|embedding 모델" | tail -8
+
+  echo
+  echo "    ℹ BGE-M3 (1024 dim 다국어) 시도하려면:"
+  echo "       DOSI_EMBEDDING_MODEL=Xenova/bge-m3 npx tsx benchmark/ablation/diagnose-retrieval-quality.ts ..."
+  echo "       ~600MB 다운로드 필요 · 첫 실행 1-2분 · 이후 캐시"
+
+  echo
+  echo "--- 3-legacy. all vs gamma (현 default 로 재측정) ---"
   npx tsx benchmark/ablation/diagnose-retrieval-quality.ts \
     --sample --topk 5 --modes off --handoff all,gamma \
     2>&1 | grep -E "전체 집계|mode · sp|off·off|카테고리별|MRR" | tail -15
@@ -190,6 +213,106 @@ run_env_sweep() {
 }
 
 # ────────────────────────────────────────────────
+run_field_pilot() {
+  echo
+  echo "══ B3 · Phase IV pilot · embedding-based scene formation (F2) ═══"
+  echo "    BGE-large embedding 으로 shard-pair cosine → threshold clustering"
+  echo "    §15.8 F1 실패 재시도 · embedding 원재료 확보 후 재검증"
+  echo
+  npx tsx benchmark/ablation/study-field-embedding.ts --sample 2>&1 \
+    | grep -E "모델|shards|scenes|threshold|cosine|intra|inter|separation|결론|components|largest|싱글|singletons|Phase IV" | head -80
+}
+
+run_gamma_analysis() {
+  echo
+  echo "══ B2 · γ scope 재분석 (BGE 환경) ═══════════════════════════"
+  echo "    γ improved / regressed / both-miss 분류. BGE 에서 scope 가 유용한지 확인."
+  echo
+  npx tsx benchmark/ablation/diagnose-gamma-failures.ts --sample --topk 5 2>&1 \
+    | grep -E "hit@5 변화|both hit|improved|regressed|both miss|rank-1 만|\[.*\]|expected|all retrieved|γ retrieved|embedding 모델" | head -80
+}
+
+run_rerank_sweep() {
+  echo
+  echo "══ B1 · Rerank 5-axis 개별 기여도 (BGE-large 환경, gamma handoff) ═"
+  echo "    전수 on (baseline) → 각 축 off 로 격리"
+  echo
+  local COMMON="--sample --topk 5 --modes off --handoff gamma"
+  local GREP="전체 집계|off·off·gamma|embedding 모델"
+
+  echo "--- B1a. baseline (모든 축 on) ---"
+  npx tsx benchmark/ablation/diagnose-retrieval-quality.ts $COMMON 2>&1 | grep -E "$GREP" | tail -5
+
+  echo
+  echo "--- B1b. coherence (street) off ---"
+  DOSI_RERANK_COHERENCE=off npx tsx benchmark/ablation/diagnose-retrieval-quality.ts $COMMON 2>&1 | grep -E "$GREP" | tail -3
+
+  echo
+  echo "--- B1c. city off ---"
+  DOSI_RERANK_CITY=off npx tsx benchmark/ablation/diagnose-retrieval-quality.ts $COMMON 2>&1 | grep -E "$GREP" | tail -3
+
+  echo
+  echo "--- B1d. ancestry off ---"
+  DOSI_RERANK_ANCESTRY=off npx tsx benchmark/ablation/diagnose-retrieval-quality.ts $COMMON 2>&1 | grep -E "$GREP" | tail -3
+
+  echo
+  echo "--- B1e. recency off ---"
+  DOSI_RERANK_RECENCY=off npx tsx benchmark/ablation/diagnose-retrieval-quality.ts $COMMON 2>&1 | grep -E "$GREP" | tail -3
+
+  echo
+  echo "--- B1f. scene off ---"
+  DOSI_RERANK_SCENE=off npx tsx benchmark/ablation/diagnose-retrieval-quality.ts $COMMON 2>&1 | grep -E "$GREP" | tail -3
+
+  echo
+  echo "--- B1g. 전 축 off (순수 BM25+embedding) ---"
+  DOSI_RERANK_COHERENCE=off DOSI_RERANK_CITY=off DOSI_RERANK_ANCESTRY=off DOSI_RERANK_RECENCY=off DOSI_RERANK_SCENE=off \
+    npx tsx benchmark/ablation/diagnose-retrieval-quality.ts $COMMON 2>&1 | grep -E "$GREP" | tail -3
+
+  echo
+  echo "    ℹ baseline 대비 각 축 off 수치가 올라가면 → 그 축이 BGE 환경에서 해로움"
+  echo "       내려가면 → 그 축이 여전히 유용함"
+}
+
+run_domain_inference() {
+  echo
+  echo "══ C1 · Plan C — Dynamic LLM domain inference (2026-04-19) ══"
+  echo "    공간체계 health check 의 'general 77.5%' 해결 검증"
+  echo "    DOSI_DOMAIN_INFERENCE=keyword (현재 default · baseline) vs llm"
+  echo "    📁 JSON 결과는 benchmark/results/spatial-health/ 에 자동 저장"
+  echo
+
+  # stdout 로그 캡처 (영속 기록 · workflow 원칙: 모든 실험은 파일로 남긴다)
+  local LOG_DIR="benchmark/results/spatial-health"
+  mkdir -p "$LOG_DIR"
+  local LOG_TS=$(date +%Y-%m-%dT%H-%M-%S)
+
+  echo "--- C1a. baseline (keyword inferDomain) ---"
+  DOSI_DOMAIN_INFERENCE=keyword \
+    npx tsx benchmark/ablation/diagnose-spatial-health.ts --sample \
+    2>&1 | tee "$LOG_DIR/domain-inference-keyword-${LOG_TS}.log" \
+    | grep -E "L1\. 시|general|travel|work|learning|health|personal|tech|모든|편향|💾" | head -15
+
+  if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+    echo
+    echo "--- C1b. LLM SKIP (ANTHROPIC_API_KEY 미설정) ---"
+    echo "       export ANTHROPIC_API_KEY=sk-ant-... && $0 domain-inference"
+    return
+  fi
+
+  echo
+  echo "--- C1b. LLM dynamic (Haiku 1-shot · cache → ~\$0.006 첫 실행) ---"
+  DOSI_DOMAIN_INFERENCE=llm \
+    npx tsx benchmark/ablation/diagnose-spatial-health.ts --sample \
+    2>&1 | tee "$LOG_DIR/domain-inference-llm-${LOG_TS}.log" \
+    | grep -E "L1\. 시|시 \(domain\)|shards \(|편중|Domain|domain 수|domain 모델|모든|💾" | head -30
+
+  echo
+  echo "    🎯 기대: general fallback ~0%, 자연어 domain 다수"
+  echo "    캐시 위치: \${DOSI_DATA_DIR:-~/.dosi}/domain-name-cache.json"
+  echo "    📁 stdout log: $LOG_DIR/domain-inference-*-${LOG_TS}.log"
+  echo "    📁 JSON: $LOG_DIR/spatial-health-*.json (diagnose-spatial-health 가 직접 저장)"
+}
+
 case "${STAGE}" in
   all)
     run_compile
@@ -198,15 +321,19 @@ case "${STAGE}" in
     run_rewriter_sweep
     run_ablation
     ;;
-  compile)    run_compile ;;
-  smoke)      run_smoke ;;
-  retrieval)  run_retrieval ;;
-  ablation)   run_ablation ;;
-  rewriter)   run_rewriter_sweep ;;
-  env-sweep)  run_env_sweep ;;
+  compile)        run_compile ;;
+  smoke)          run_smoke ;;
+  retrieval)      run_retrieval ;;
+  ablation)       run_ablation ;;
+  rewriter)       run_rewriter_sweep ;;
+  env-sweep)      run_env_sweep ;;
+  rerank-sweep)   run_rerank_sweep ;;
+  gamma-analysis) run_gamma_analysis ;;
+  field-pilot)    run_field_pilot ;;
+  domain-inference) run_domain_inference ;;
   *)
     echo "❌ 알 수 없는 stage: ${STAGE}"
-    echo "사용: $0 [all|compile|smoke|retrieval|ablation|rewriter|env-sweep]"
+    echo "사용: $0 [all|compile|smoke|retrieval|ablation|rewriter|env-sweep|rerank-sweep|gamma-analysis|field-pilot|domain-inference]"
     exit 1
     ;;
 esac

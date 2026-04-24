@@ -124,29 +124,44 @@ export interface GraphEdge {
   weight?: number;
 }
 
-// ── Scene/먼지 ──────────────────────────────────
+// ── ShardCluster (v1 legacy) · Scene (v2) ─────────────────
+//
+// 네이밍 정리 (2026-04-20, docs/SCENE-NAMING.md 참조):
+//   ShardCluster (구 Scene interface)
+//     · shard 내용 fingerprint 로 모인 cluster. 공간 개념 없음.
+//     · findOrCreateShardCluster 로 ingest 시 생성, store 에 영속.
+//     · @deprecated · 향후 v2 Scene 으로 수렴 예정.
+//   Scene (canonical, v2 spatial region)
+//     · node community + induced edges + address 삼위일체의 공간 영역.
+//     · 구현체: engine.ts 의 Scene interface (구 MaterializedScene).
+//     · rebuildSpatial 에서 LPA 로 재구축 · in-memory only.
+//
+// SceneCitation 은 prompt-layer 의 "scene 단위 인용 그룹" — source 가
+// ShardCluster 이든 Scene 이든 수용.
 
 /**
- * Scene — 맥락의 구름.
+ * ShardCluster — shard 내용 fingerprint clustering (v1 legacy).
  *
- * shard가 시간이 지나면 scene으로 분해된다.
- * scene은 공간 주소(거리/구)를 가지며, 앵커 역할을 한다.
- * 추론 시 scene을 통해 "이게 무슨 맥락인지" 인지한다.
+ * @deprecated SceneV2 완성 시 제거 예정. 현재는 retrieval γ handoff 와
+ * citation default grouping 에서 사용.
  *
  * 인지 모델: 메모/다이어리 확인 — 명시적으로 꺼내서 맥락 확인.
+ * (docs 의 "Scene = N+E+A" 정의와는 별개 — 이건 shard-level clustering)
+ *
+ * 저장: scenes.json (legacy 파일명 유지 · persist 호환).
  */
-export interface Scene {
+export interface ShardCluster {
   id: string;
-  /** scene 요약 (자연어 — 이 맥락이 무엇인지) */
+  /** cluster 요약 (자연어 — 이 shard 집합의 공통 주제) */
   summary: string;
-  /** 소속 거리 (공간 정체성) */
+  /** 소속 거리 (공간 정체성) — 노드 street 투영 */
   street?: string;
   /** 소속 구/시 (상위 공간) */
   district?: string;
-  /** 이 scene에 속하는 shard id 목록 (맥락의 구름) */
+  /** 이 cluster 에 속하는 shard id 목록 (primary) */
   shardIds: string[];
-  /** 상위 scene id (scene → 더 넓은 scene) */
-  parentSceneId?: string;
+  /** 상위 cluster id (cluster → 더 넓은 cluster) */
+  parentClusterId?: string;
   /** 공간 배치에 사용된 node id 목록 (하부 인프라, 추론에 안 쓰임) */
   spatialNodeIds: string[];
   createdAt: number;
@@ -158,16 +173,17 @@ export interface Scene {
 export interface Shard {
   id: string;
   content: string;
-  /** @deprecated 레거시 — 노드 앵커링. 새 코드는 anchorSceneIds 사용. */
+  /** @deprecated 레거시 — 노드 앵커링. 새 코드는 anchorClusterIds 사용. */
   anchorNodeIds: string[];
-  /** 이 shard가 속하는 scene (맥락 앵커) */
-  anchorSceneIds: string[];
+  /** 이 shard 가 속하는 ShardCluster id 목록 (v1 legacy anchor).
+   *  JSON 직렬화 시에는 'anchorSceneIds' 로 저장됨 (persist 호환, storage translate). */
+  anchorClusterIds: string[];
   /** shard 생성 시의 쿼리/명령 */
   query: string;
   /** 부모 shard id 목록 (시간순 DAG) */
   parentShardIds: string[];
   createdAt: number;
-  /** 이 shard가 consolidation 되었는지 (digest가 scene에 안착) */
+  /** 이 shard 가 consolidation 되었는지 (digest 가 cluster 에 안착) */
   consolidated?: boolean;
 }
 
@@ -249,6 +265,10 @@ export interface SceneCitation {
     createdAt: number;
     /** rerank score (디버깅·정렬용). */
     score: number;
+    /** 2026-04-20 P2-S6-F · v1 ShardCluster id (shard.anchorClusterIds[0]).
+     *  cg=street 렌더링에서 street 블록 내 semantic 서브그룹 헤더 생성용.
+     *  cg=scene 에선 citation.sceneId 와 동일 → 렌더링 영향 無. 없으면 orphan. */
+    clusterId?: string;
   }>;
 }
 

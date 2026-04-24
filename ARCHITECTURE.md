@@ -978,11 +978,13 @@ NEXT-SESSION-PROMPT §2.A 의 MOIM handoff format 재논의 항목 구현. defau
 |---|---|---|
 | V1 (current default) | 전체 shards bullet 평평 + `[scene#N:shard#M]` inline | ✅ Phase III v1.0 기본 |
 | V2 (scene digest only) | scene summary 만 — 원문 제거 | ❌ 기각 (V4 anchor 실패 2026-04-18, −62pp) |
-| **V3** (opt-in) | scene 헤더 `#### [scene#N] summary · domain` + 그 아래 `[shard#M · age]` | ✅ Mac 60Q QA 에서 V1 전 지표 우위 확인 (2026-04-18) |
+| **V3** (default 2026-04-20) | scene 헤더 `#### [scene#N] summary · domain` + 그 아래 `[shard#M · age]`. street citation 이면 내부 cluster 별 `##### A./B.` 서브그룹 | ✅ 60Q QA 에서 P0 대비 Bin +8.4pp / Halluc −15pp / Missing −22pp (#41 2026-04-20) |
 
 **구현:**
-- `RenderOptions.layout: 'flat' | 'scene-grouped'` 추가 (prompt-renderer.ts).
-- `DOSI_PROMPT_LAYOUT` env 로 engine 경로에서 전환. default `flat`.
+- `RenderOptions.layout: 'flat' | 'scene-grouped'` (prompt-renderer.ts).
+- `DOSI_PROMPT_LAYOUT` env 로 override 가능. **default `scene-grouped`** (2026-04-20 #41 채택).
+- `DOSI_CITATION_GROUP` env 로 citation 축 override 가능. **default `street`** (2026-04-20 #41).
+- P2-S6-F (#40): street citation 내 v1 cluster 서브그룹 렌더링 — 같은 street 안에 여러 토픽 (예: "선물 정리" + "카라멜 베이킹") 이 섞일 때 `##### A./B.` 서브헤더로 분리. 이 rendering fix 로 cg=street 의 Halluc 회귀가 −3.3pp 로 역전됨.
 - V3 에서는 citation 순서 (sceneMarker 오름) 를 scene 섹션 순서로 사용. Shard marker 가 scene 헤더 하위에서 `[shard#M]` 로 축약 (scene 은 헤더가 표시).
 - Multi-scene anchor 로 citation 에서 누락된 high-res shard 는 "#### 부가 맥락 (non-primary scene)" 블록에 fallback 렌더 — 원문 소실 방지.
 - 인용 색인 블록은 두 layout 공유 — `[scene#N:shard#M]` 재인용 지침 유지.
@@ -1065,7 +1067,7 @@ V3 (scene-grouped):
   - cite_memory MCP tool
   - QueryRewriter interface + identity/heuristic stub
   - engine 통합 (searchShardsOnlyMulti)
-  - V3 prompt layout (scene-grouped, opt-in via DOSI_PROMPT_LAYOUT)
+  - V3 prompt layout (scene-grouped · 2026-04-20 #41 default 채택 · DOSI_PROMPT_LAYOUT=flat 으로 V1 복귀 가능)
   - 최적화 pass: P1 rerank 축 4, P2 anomaly cache, P3 env 노출
   - sandbox smoke test × 2 (citation + V3 layout)
 
@@ -1081,6 +1083,72 @@ V3 (scene-grouped):
   - Low-res shard 의 scene-level citation 포함
   - Scene 에 domain 정식 필드 (현재는 shardToDomain 매핑 간접 조회)
 ```
+
+---
+
+## 17. Stage 1 (C) · Embedding backbone 상향 (2026-04-19)
+
+DOSI 공간체계의 **seed 품질 = retrieval ceiling** 이라는 진단 (CROSS-SESSION-NOTE §A:
+"BM25 이미 hit@5 90%, DOSI 구조 기여 +0~1.7pp") 을 해소하기 위한 1차 개입.
+
+### 17.1 배경 — 왜 embedding 상향인가
+
+Phase II γ 검증 이후 남은 제약:
+- hit@5 천장 ~90% (BM25 + MiniLM 하이브리드의 상한)
+- DOSI 공간체계 (scene scope + γ rerank) 가 기여할 수 있는 여지 제한적
+- CROSS-SESSION-NOTE §B "4 Q structural miss — seed 가 엉뚱한 scene 감지" 영구 unreachable
+
+Stage 1 의 가설: **embedding backbone 을 현대 모델 (BGE 계열, 2023+) 로 올리면 seed 정확도가 대폭 상승**하여 상한 자체가 올라감. 동시에 Phase IV (§15.8) 의 "F1 pilot 실패 = embedding 원재료 부족" 도 해소.
+
+### 17.2 구현
+
+`src/embedding.ts`:
+- `DEFAULT_MODEL` = `Xenova/bge-large-en-v1.5` (2023 · 1024 dim)
+- `FALLBACK_MODEL` = `Xenova/all-MiniLM-L6-v2` (2021 · 384 dim)
+- env `DOSI_EMBEDDING_MODEL` 로 선택 가능
+- 모델 로드 실패 시 자동 fallback
+- `getActiveEmbeddingModel()` 디버그 helper
+
+### 17.3 실측 결과 (Mac 60Q LongMemEval oracle_50, 2026-04-19)
+
+| 모델 | dim | hit@1 | hit@3 | hit@5 | MRR | Recall |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniLM-L6-v2 (baseline) | 384 | 70.0% | 86.7% | 88.3% | 0.774 | 77.8% |
+| BGE-base-en-v1.5 | 768 | **80.0%** | 85.0% | 88.3% | **0.830** | **82.4%** |
+| **BGE-large-en-v1.5** (new default) | 1024 | **81.7%** | **88.3%** | **91.7%** | **0.848** | **86.1%** |
+
+**BGE-large vs MiniLM Δ:** hit@1 **+11.7pp**, hit@5 **+3.4pp**, MRR **+0.074**, Recall **+8.3pp**.
+
+**hit@5 천장 90% 돌파 (→ 91.7%)** — CROSS-SESSION-NOTE §A 의 constraint 해소.
+
+### 17.4 예상외 발견 — γ handoff 역전
+
+Phase II 에서 `hf=gamma default` 는 MiniLM 환경 기준 rank-1 개선 (+1.7pp hit@1). 그러나 BGE 환경에서는 역전:
+
+| 모델 | all hit@1 | gamma hit@1 | γ 효과 |
+|---|---:|---:|---:|
+| MiniLM (Phase II) | 70.0% | 71.7% | **+1.7pp** |
+| BGE-base | 80.0% | 76.7% | **−3.3pp** |
+| BGE-large | 81.7% | 80.0% | **−1.7pp** |
+
+**해석 (가설):**
+- BGE seed 가 이미 정확하여 `scene scope filter` 가 오히려 유용 shard 를 배제
+- 또는 `5-axis rerank` bonus 가 새로운 score 분포에서 과도 개입
+- 또는 scene 형성 (BM25 overlap 0.3) 이 BGE 기반 semantic 과 mismatch
+
+**결론:** Phase II 의 `γ default` 결정은 **MiniLM 전제**. BGE 환경에서는 재검증 필요. 현재 code default 는 `γ` 유지 (Phase III.5 에서 QA ablation 으로 LLM downstream 효과 확인 후 최종 결정).
+
+### 17.5 Phase IV 재시도 조건 충족
+
+§15.8 F1 pilot 실패 원인 = "BGE 가중 + weighted LPA 로 부족, embedding similarity edge 필요". BGE-large 로 seed 품질 확보 → embedding-based shard similarity 로 scene formation (Louvain · weighted community detection) 재시도 가능. 다음 세션 우선순위.
+
+### 17.6 SaaS 목표 도달도
+
+| 단계 | hit@5 | 현재 | 상태 |
+|---|---:|---:|---|
+| Tier 1 목표 | 90%+ | 91.7% (BGE-large) | ✅ 달성 |
+| Tier 2 목표 (SaaS 경쟁력) | 92-94% | 91.7% | 🟢 근접 |
+| Tier 3 목표 | 94%+ | — | 🟡 reranker / Phase IV / HyDE |
 
 ---
 

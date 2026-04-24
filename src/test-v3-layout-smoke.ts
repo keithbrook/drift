@@ -54,8 +54,8 @@ if (!ctx.scenePromptInternal) {
 }
 
 // 같은 internal struct 에 두 layout 을 각각 적용해 비교.
-// engine.promptLayout default 'flat' — ctx.scenePrompt 는 이미 V1.
-// V3 는 별도 렌더 호출.
+// engine.promptLayout production default (#41 2026-04-20) 는 'scene-grouped' — ctx.scenePrompt 는
+// 이미 V3. 아래 v1Prompt/v3Prompt 는 ctx 에 의존하지 않고 layout 을 명시 주입하여 두 경로 모두 재렌더.
 const v1Prompt = renderScenePrompt(
   ctx.scenePromptInternal as Parameters<typeof renderScenePrompt>[0],
   { mode: 'beta', layout: 'flat' }

@@ -194,7 +194,8 @@ caller 는 LLM 답변에 "[scene#2:shard#1] 에 따르면…" 형태로 인용 �
         content: shard.content,
         query: shard.query,
         createdAt: shard.createdAt,
-        anchorSceneIds: shard.anchorSceneIds,
+        // External MCP payload key stays `anchorSceneIds` (API compat) — internal is `anchorClusterIds`.
+        anchorSceneIds: shard.anchorClusterIds,
         parentShardIds: shard.parentShardIds,
         consolidated: shard.consolidated ?? false,
       };
@@ -206,7 +207,7 @@ caller 는 LLM 답변에 "[scene#2:shard#1] 에 따르면…" 형태로 인용 �
             : undefined);
 
     if (sceneIdToLookUp) {
-      const scene = store.getScene(sceneIdToLookUp);
+      const scene = store.getShardCluster(sceneIdToLookUp);
       if (!scene) {
         return {
           content: [
@@ -217,7 +218,7 @@ caller 는 LLM 답변에 "[scene#2:shard#1] 에 따르면…" 형태로 인용 �
           ],
         };
       }
-      const sceneShards = store.getShardsForScene(scene.id);
+      const sceneShards = store.getShardsForCluster(scene.id);
       // districtId 집계 (B1 — citation label 전용)
       const districtTally = new Map<string, number>();
       // domain 집계 (자연어, 출력 가능)
@@ -284,7 +285,7 @@ shard는 이 노드들에 앵커링되어 공간 주소를 갖게 됩니다.
         content: [
           {
             type: 'text' as const,
-            text: `기억 저장 완료.\n\n- ID: ${shard.id}\n- 앵커 scene: ${(shard.anchorSceneIds ?? []).join(', ') || '(없음)'}\n- 앵커 노드: ${shard.anchorNodeIds.length}개\n- 부모 shard: ${shard.parentShardIds.length}개 연결`,
+            text: `기억 저장 완료.\n\n- ID: ${shard.id}\n- 앵커 scene: ${(shard.anchorClusterIds ?? []).join(', ') || '(없음)'}\n- 앵커 노드: ${shard.anchorNodeIds.length}개\n- 부모 shard: ${shard.parentShardIds.length}개 연결`,
           },
         ],
       };
@@ -296,7 +297,7 @@ shard는 이 노드들에 앵커링되어 공간 주소를 갖게 됩니다.
       content: [
         {
           type: 'text' as const,
-          text: `기억 저장 완료 (먼지 분해).\n\n- ID: ${shard.id}\n- 분해 노드: ${chunkNodeIds.length}개 생성\n- 앵커 scene: ${(shard.anchorSceneIds ?? []).join(', ') || '(없음)'}\n- 부모 shard: ${shard.parentShardIds.length}개 연결`,
+          text: `기억 저장 완료 (먼지 분해).\n\n- ID: ${shard.id}\n- 분해 노드: ${chunkNodeIds.length}개 생성\n- 앵커 scene: ${(shard.anchorClusterIds ?? []).join(', ') || '(없음)'}\n- 부모 shard: ${shard.parentShardIds.length}개 연결`,
         },
       ],
     };

@@ -125,7 +125,7 @@ async function main() {
   console.error(`[diag] session↔shard: ${sessionToShardId.size} mapped`);
 
   // Materialized street scenes (engine 내부 접근)
-  const scenes = (engine as any).getAllStreetScenes?.() ?? [];
+  const scenes = (engine as any).getAllScenes?.() ?? [];
   console.error(`[diag] street scenes: ${scenes.length}`);
   // shard → scene labels 역인덱스
   const shardToScenes = new Map<string, string[]>();

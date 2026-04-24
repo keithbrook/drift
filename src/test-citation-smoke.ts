@@ -56,7 +56,7 @@ await engine.rebuildIndex();
 await engine.rebuildSpatial();
 
 // 검증 1: scene 이 만들어졌는지
-const scenes = store.getScenes();
+const scenes = store.getShardClusters();
 console.log(`[smoke] scenes formed: ${scenes.length}`);
 for (const s of scenes) {
   console.log(`  - ${s.id} (${s.shardIds.length} shards): ${s.summary.slice(0, 60)}`);
@@ -114,8 +114,8 @@ if (!firstCitation) {
 } else {
   const firstShardRef = firstCitation.shards[0];
   const cited = store.getShards().find((s) => s.id === firstShardRef.shardId);
-  const scene = store.getScene(firstCitation.sceneId);
-  const sceneShards = store.getShardsForScene(firstCitation.sceneId);
+  const scene = store.getShardCluster(firstCitation.sceneId);
+  const sceneShards = store.getShardsForCluster(firstCitation.sceneId);
   console.log(`  [scene#${firstCitation.sceneMarker}:shard#${firstShardRef.shardMarker}] lookup:`);
   console.log(`    shard found: ${cited ? '✅' : '❌'} — ${cited?.content.slice(0, 50)}`);
   console.log(`    scene found: ${scene ? '✅' : '❌'} — ${scene?.summary}`);

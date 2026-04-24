@@ -153,13 +153,24 @@ async function main() {
 
   // 2026-04-18 V4 · MOIM handoff
   const handoffArg = args.indexOf('--handoff');
-  const handoffModes: Array<'all' | 'anchor' | 'beta' | 'gamma'> =
+  const handoffModes: Array<'all' | 'anchor' | 'beta' | 'gamma' | 'street'> =
     handoffArg >= 0
       ? args[handoffArg + 1].split(',').map((s) => s.trim())
-          .filter((m): m is 'all' | 'anchor' | 'beta' | 'gamma' =>
-            m === 'all' || m === 'anchor' || m === 'beta' || m === 'gamma'
+          .filter((m): m is 'all' | 'anchor' | 'beta' | 'gamma' | 'street' =>
+            m === 'all' || m === 'anchor' || m === 'beta' || m === 'gamma' || m === 'street'
           )
       : ['all'];
+
+  // 2026-04-20 P2-S6-E · citation grouping axis
+  //   --citation-group scene,street → 각 retrieval × 각 그룹 모드 조합으로 retriever 생성.
+  //   retrieve 호출 직전에 engine.setCitationGroup(cg) → ctor-env 버그 회피.
+  //   미지정 시 env DOSI_CITATION_GROUP 또는 'street' (2026-04-20 #41 production default).
+  const cgArg = args.indexOf('--citation-group');
+  const citationGroupModes: Array<'scene' | 'street'> =
+    cgArg >= 0
+      ? args[cgArg + 1].split(',').map((s) => s.trim())
+          .filter((m): m is 'scene' | 'street' => m === 'scene' || m === 'street')
+      : [((process.env.DOSI_CITATION_GROUP as 'scene' | 'street') ?? 'street')];
 
   // 데이터 선택
   const dataFile =
@@ -185,6 +196,7 @@ async function main() {
   console.log(`  District modes: ${districtModes.join(', ')}`);
   console.log(`  Scene propagation: ${scenePropModes.join(', ')}`);
   console.log(`  Handoff: ${handoffModes.join(', ')}`);
+  console.log(`  Citation group: ${citationGroupModes.join(', ')}`);
   console.log('');
 
   const entries: LongMemEvalEntry[] = JSON.parse(readFileSync(dataPath, 'utf8'));
@@ -207,29 +219,37 @@ async function main() {
     engine.setDistrictMode(mode);
     engines.push({ mode, engine });
 
-    // 각 district 엔진 × scenePropagation × handoff 조합마다 retriever 인스턴스 생성.
-    // 엔진은 공유되지만 setScenePropagation 이 retrieval 시점 상태를 바꿔야 하므로,
+    // 각 district 엔진 × scenePropagation × handoff × citationGroup 조합마다 retriever 인스턴스 생성.
+    // 엔진은 공유되지만 setScenePropagation/setCitationGroup 이 retrieval 시점 상태를 바꿔야 하므로,
     //   여기선 ingest 공유·retrieval 시 per-variant 엔진 상태 변경 방식이 깔끔.
     //   단순화 위해 각 조합마다 전용 retriever wrapper 생성 (retrieve 시점에 상태 토글).
     for (const sp of scenePropModes) {
       for (const hf of handoffModes) {
-        const name =
-          districtModes.length === 1 && mode === 'off' &&
-          scenePropModes.length === 1 && sp === 'off' &&
-          handoffModes.length === 1 && hf === 'all'
-            ? 'alpha_dosi'                             // 단일 baseline 호환
-            : `alpha_dosi_${mode}_sp-${sp}_hf-${hf}`;
-        const baseRetr = await createAlphaRetriever(engine, { name, handoffMode: hf });
-        // scenePropagation 은 retrieve 호출 직전에 엔진 상태 토글
-        const wrapped: Retriever = {
-          name: baseRetr.name,
-          ingest: baseRetr.ingest,  // 공유 ingest
-          retrieve: async (q, k) => {
-            engine.setScenePropagation(sp);
-            return baseRetr.retrieve(q, k);
-          },
-        };
-        retrievers.push(wrapped);
+        for (const cg of citationGroupModes) {
+          // 2026-04-20 #41 · singleAxes 는 "축을 안 건드린 production-default 조합" 을 의미.
+          //   cg default 가 'scene' → 'street' 로 바뀌었으므로 해당 check 도 'street' 로 업데이트.
+          //   이전 v1 호환 path 는 `alpha_dosi_off_sp-off_hf-all_cg-scene` 로 verbose naming.
+          const singleAxes =
+            districtModes.length === 1 && mode === 'off' &&
+            scenePropModes.length === 1 && sp === 'off' &&
+            handoffModes.length === 1 && hf === 'all' &&
+            citationGroupModes.length === 1 && cg === 'street';
+          const name = singleAxes
+            ? 'alpha_dosi'                             // 단일 baseline 호환 (production default)
+            : `alpha_dosi_${mode}_sp-${sp}_hf-${hf}_cg-${cg}`;
+          const baseRetr = await createAlphaRetriever(engine, { name, handoffMode: hf });
+          // scenePropagation + citation group 은 retrieve 호출 직전에 엔진 상태 토글
+          const wrapped: Retriever = {
+            name: baseRetr.name,
+            ingest: baseRetr.ingest,  // 공유 ingest
+            retrieve: async (q, k) => {
+              engine.setScenePropagation(sp);
+              engine.setCitationGroup(cg);
+              return baseRetr.retrieve(q, k);
+            },
+          };
+          retrievers.push(wrapped);
+        }
       }
     }
   }

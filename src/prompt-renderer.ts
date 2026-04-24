@@ -60,7 +60,8 @@ export interface ScenePromptInternal {
 export interface RenderOptions {
   /** 렌더 모드. 기본 'beta'. */
   mode?: 'beta' | 'alpha';
-  /** 레이아웃. 기본 'flat' (V1). scene-grouped 는 V3. */
+  /** 레이아웃. renderer 자체 fallback 은 'flat' (V1 호환), 엔진 경유 호출은 명시적으로
+   *  engine.promptLayout 을 주입 — production default 는 'scene-grouped' (#41 2026-04-20). */
   layout?: 'flat' | 'scene-grouped';
   /** 토큰 cap (대략). 미지정 시 cap 없음. */
   maxTokens?: number;
@@ -180,17 +181,68 @@ export function renderScenePrompt(
           : c.sceneSummary;
         const reasonPart = c.reason === 'seed' ? '' : ` *(${c.reason})*`;
         lines.push(`#### [scene#${c.sceneMarker}] ${summary}${domainPart}${reasonPart}\n`);
-        for (const cs of c.shards) {
-          const shard = highResShards.find((s) => s.id === cs.shardId);
-          if (!shard) continue;
-          renderedShardIds.add(shard.id);
-          const age = formatAge(shard.createdAt);
-          const preview = shard.content.length > 1200
-            ? shard.content.slice(0, 1200) + '…'
-            : shard.content;
-          lines.push(`- [shard#${cs.shardMarker} · ${age}] ${preview}`);
+
+        // P2-S6-F · 2026-04-20 · street citation 의 경우 v1 cluster 서브그룹 유지.
+        //   street 은 spatial chain 으로 여러 LPA 영역(scene)을 품을 수 있음 → shard 들이
+        //   semantic 으로 이질일 수 있음. cluster 별로 ##### A./B./C. 서브헤더를 둬
+        //   LLM 이 "한 street 안에서도 다른 토픽"임을 인지하게 한다.
+        //   cg=scene (sceneId 가 street:* 가 아님) 에선 sceneId == primary cluster id 라
+        //   서브그룹 의미 없음 → 평평 렌더 (else branch).
+        const isStreet = c.sceneId.startsWith('street:');
+        const distinctClusters = isStreet
+          ? new Set(c.shards.map((s) => s.clusterId).filter((x): x is string => !!x))
+          : new Set<string>();
+        const useSubGroups = isStreet && distinctClusters.size > 1;
+
+        if (useSubGroups) {
+          // clusterId 첫 등장 순서 보존 (입력 shards 가 이미 score 정렬). undefined 는 별도 버킷.
+          const groupOrder: Array<string | null> = [];
+          const byCluster = new Map<string | null, typeof c.shards>();
+          for (const cs of c.shards) {
+            const key = cs.clusterId ?? null;
+            if (!byCluster.has(key)) {
+              byCluster.set(key, []);
+              groupOrder.push(key);
+            }
+            byCluster.get(key)!.push(cs);
+          }
+          let subIdx = 0;
+          for (const key of groupOrder) {
+            const group = byCluster.get(key)!;
+            const letter = String.fromCharCode(65 + subIdx); // A, B, C, ...
+            subIdx += 1;
+            // 서브그룹 토픽 힌트 — 첫 shard 의 content 앞 40자 (R-I3: cluster id 노출 X).
+            const firstShard = highResShards.find((s) => s.id === group[0].shardId);
+            const hint = firstShard
+              ? firstShard.content.slice(0, 40).replace(/\s+/g, ' ').trim()
+              : '';
+            const label = key === null ? '미배정 토픽' : (hint || '토픽');
+            lines.push(`##### ${letter}. ${label}\n`);
+            for (const cs of group) {
+              const shard = highResShards.find((s) => s.id === cs.shardId);
+              if (!shard) continue;
+              renderedShardIds.add(shard.id);
+              const age = formatAge(shard.createdAt);
+              const preview = shard.content.length > 1200
+                ? shard.content.slice(0, 1200) + '…'
+                : shard.content;
+              lines.push(`- [shard#${cs.shardMarker} · ${age}] ${preview}`);
+            }
+            lines.push('');
+          }
+        } else {
+          for (const cs of c.shards) {
+            const shard = highResShards.find((s) => s.id === cs.shardId);
+            if (!shard) continue;
+            renderedShardIds.add(shard.id);
+            const age = formatAge(shard.createdAt);
+            const preview = shard.content.length > 1200
+              ? shard.content.slice(0, 1200) + '…'
+              : shard.content;
+            lines.push(`- [shard#${cs.shardMarker} · ${age}] ${preview}`);
+          }
+          lines.push('');
         }
-        lines.push('');
       }
       // citation 에 들어가지 않은 high-res (multi-scene anchor 케이스) 는 fallback block.
       const orphans = highResShards.filter((s) => !renderedShardIds.has(s.id));

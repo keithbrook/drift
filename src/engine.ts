@@ -12,7 +12,7 @@ import type {
   GraphNode,
   GraphEdge,
   Shard,
-  Scene,
+  ShardCluster,
   ResolvedContext,
   SceneCitation,
   StreetMembership,
@@ -374,7 +374,7 @@ function formatAge(ts: number): string {
  * 기존 Scene (shard-grouping) 과는 별도로 유지 — node-region 관점의 새 layer.
  * P2-S5 retrieval A/B 에서 scene 엔드포인트로 사용 후보.
  */
-export interface MaterializedScene {
+export interface Scene {
   streetLabel: string;
   coreNodes: Set<string>;
   haloNodes: Set<string>;
@@ -426,10 +426,17 @@ export class SpatialMemoryEngine {
   /**
    * Street 기반 materialize 된 scene (P2-S4 · 2026-04-20).
    * key  = LPA street label (substreet 이 아닌 street)
-   * val  = MaterializedScene { coreNodes, haloNodes, shardIds }
+   * val  = Scene { coreNodes, haloNodes, shardIds }
    * rebuildSpatial() 에서 streets 갱신 후 자동 채움.
    */
-  private streetScenes = new Map<string, MaterializedScene>();
+  private scenesByStreet = new Map<string, Scene>();
+
+  /**
+   * Shard → street scene labels 역인덱스 (P2-S6-A · 2026-04-20).
+   * materializeScenes 에서 scenesByStreet 갱신 후 함께 채움.
+   * retrieve 단계 rerank 축 5 (street-scene co-membership) 에서 O(1) 조회.
+   */
+  private shardToScenes = new Map<string, string[]>();
 
   /**
    * DistrictRegistry (2026-04-18 · Phase I).
@@ -464,13 +471,13 @@ export class SpatialMemoryEngine {
   /**
    * Scene 네트워크 (2026-04-18 · Phase II).
    *
-   *   sceneAdj         : scene id → adjacent scene ids (content token Jaccard >= cutoff)
+   *   clusterAdj         : scene id → adjacent scene ids (content token Jaccard >= cutoff)
    *   sceneTokenCache  : scene id → aggregated content tokens (member shards 합집합)
    *   scenePropagation : retrieval 시 scene 이웃까지 확장할지
    *                       'off'   = scene 무시 (baseline)
    *                       '1hop'  = 직접 인접 scene 의 shard 도 candidate 에 추가
    *                       '2hop'  = 2 단계 인접까지
-   *   sceneAdjCutoff   : Jaccard threshold (진단 결과 0.10 sweet spot)
+   *   clusterAdjCutoff   : Jaccard threshold (진단 결과 0.10 sweet spot)
    *   scenePropagationWeight : propagated shard 점수 곱셈 계수 (< 1.0)
    *
    * 진단 근거:
@@ -478,18 +485,18 @@ export class SpatialMemoryEngine {
    *   · multi-session 기대 쌍의 91% 가 이 네트워크로 2-hop 이내 도달
    *   · LPA street(1 덩이)가 실패한 자리에 scene adjacency 가 자연스럽게 형성됨
    */
-  private sceneAdj = new Map<string, Set<string>>();
+  private clusterAdj = new Map<string, Set<string>>();
   private sceneTokenCache = new Map<string, Set<string>>();
   private scenePropagation: 'off' | '1hop' | '2hop' =
     (process.env.DOSI_SCENE_PROPAGATION as 'off' | '1hop' | '2hop') ?? 'off';
-  private sceneAdjCutoff = parseFloat(process.env.DOSI_SCENE_ADJ_CUTOFF ?? '0.10');
+  private clusterAdjCutoff = parseFloat(process.env.DOSI_SCENE_ADJ_CUTOFF ?? '0.10');
   private scenePropagationWeight = parseFloat(process.env.DOSI_SCENE_PROP_WEIGHT ?? '0.3');
 
   /**
    * Scene merge 정책 (2026-04-20 P1'-A · scene 형성 재설계).
    *
    * 배경: variant-divergence diag (50 scenes / 641 shards) 에서 scene 형성 붕괴
-   *       관측. 원인: findOrCreateScene 의 BM25 overlap 0.3 threshold 가 stopword
+   *       관측. 원인: findOrCreateShardCluster 의 BM25 overlap 0.3 threshold 가 stopword
    *       를 거르지 않아 "I'm/looking/for/my/..." 류 boilerplate 만으로 30% 채움
    *       → 다른 topic 도 같은 scene 에 합쳐짐.
    *
@@ -512,7 +519,7 @@ export class SpatialMemoryEngine {
 
   /**
    * Scene merge 전용 stopword — pronoun · modal · article · prep · query boilerplate.
-   * sceneAdjExtendedStop (DF 기반) 와 별개. ingest 시점부터 적용 가능해야 하므로 정적.
+   * clusterAdjExtendedStop (DF 기반) 와 별개. ingest 시점부터 적용 가능해야 하므로 정적.
    */
   private static SCENE_MERGE_STOPWORDS = new Set<string>([
     // pronouns
@@ -604,10 +611,39 @@ export class SpatialMemoryEngine {
   private lowResMax = parseInt(process.env.DOSI_LOW_RES_MAX ?? '200', 10);
 
   /** V3 prompt layout — scene-grouped shards (2026-04-18, NEXT-SESSION-PROMPT §2.A).
-   *  default 'flat' (V1 · 검증된 기존 동작). 'scene-grouped' 는 V3 — scene 헤더 + 그 아래 shards.
-   *  env DOSI_PROMPT_LAYOUT='flat'|'scene-grouped'. Phase III.5 QA ablation 에서 V1 vs V3 비교 예정. */
+   *  default 'scene-grouped' (V3 · Phase III 채택 2026-04-20 #41).
+   *    · 60Q QA ablation: P2_beta_v3 + cg=street 가 P0 대비 Bin +8.4pp, Halluc −15pp, Missing −22pp.
+   *    · cluster 서브그룹 렌더링 (P2-S6-F #40) 으로 street grouping 의 Halluc 회귀 해소.
+   *  env DOSI_PROMPT_LAYOUT='flat'|'scene-grouped' 로 override 가능 (flat 은 V1 호환 경로).
+   *  2026-04-20: ctor 시점에 env 1회 바인딩되어 after-ctor env 변경이 silently no-op.
+   *    → setter 추가 (diag/ablation 에서 engine 재생성 비용 피하기 위함). */
   private promptLayout: 'flat' | 'scene-grouped' =
-    (process.env.DOSI_PROMPT_LAYOUT as 'flat' | 'scene-grouped') ?? 'flat';
+    (process.env.DOSI_PROMPT_LAYOUT as 'flat' | 'scene-grouped') ?? 'scene-grouped';
+
+  /** promptLayout runtime 교체. diag/ablation 에서 engine 재생성 없이 variant 스위칭 용도.
+   *  주의: resolveContext 호출 전에 set 해야 효과 있음. */
+  setPromptLayout(layout: 'flat' | 'scene-grouped'): void {
+    this.promptLayout = layout;
+  }
+  getPromptLayout(): 'flat' | 'scene-grouped' {
+    return this.promptLayout;
+  }
+
+  /** Citation grouping runtime override (P2-S6-E · 2026-04-20).
+   *  null → env DOSI_CITATION_GROUP 경로 (기존 multi-process 워크플로 호환).
+   *  'scene' | 'street' → instance 필드가 env 덮어씀 (단일-process ablation 용).
+   *  resolveContext §⑦ 이 매 호출마다 참조. */
+  private citationGroupOverride: 'scene' | 'street' | null = null;
+  setCitationGroup(mode: 'scene' | 'street' | null): void {
+    this.citationGroupOverride = mode;
+  }
+  getCitationGroup(): 'scene' | 'street' {
+    // 2026-04-20 #41 · default 'street' 채택. 근거:
+    //   P2_beta_v3 cg=scene→street 에서 Bin +3.4pp / Halluc −3.3pp / Missing −5.0pp.
+    //   P2-S6-F (#40) cluster 서브그룹 렌더링이 street grouping 의 semantic 혼재를 해소.
+    //   env DOSI_CITATION_GROUP='scene'|'street' 로 override 가능.
+    return this.citationGroupOverride ?? ((process.env.DOSI_CITATION_GROUP as 'scene' | 'street') ?? 'street');
+  }
 
   // NOTE: rerankCoherenceOn · rerankCityOn · rerankAncestryOn · rerankRecencyOn
   //       · rerankSceneOn 은 아래쪽 (line 494 근처) 에 이미 정의됨. Stage 1 BGE
@@ -628,6 +664,10 @@ export class SpatialMemoryEngine {
   private rerankRecencyOn = process.env.DOSI_RERANK_RECENCY !== 'off';
   private rerankSceneOn = process.env.DOSI_RERANK_SCENE !== 'off';
   private rerankCityOn = process.env.DOSI_RERANK_CITY !== 'off';
+  // 축 5 (street-scene co-membership) — 2026-04-20 rollback.
+  //   1k A/B 에서 r@1 −3.1pp / MRR −0.018 regression. 재랭크 axis 는 scope 확장이 안 됨.
+  //   → S6-A' 에서 handoffMode='street' (새 Scene 기반 scope filter) 로 대체 예정.
+  // private rerankStreetSceneOn = process.env.DOSI_RERANK_STREET_SCENE === 'on';
 
   /** Phase III · Anomaly cache (2026-04-18 P2 최적화).
    *  매 쿼리 O(S) 의 전체 scene 스캔 (24h 내 shard 카운트) 제거.
@@ -652,7 +692,7 @@ export class SpatialMemoryEngine {
    */
   private computeAnomalies(
     shardMap: Map<string, Shard>,
-    allScenes: Scene[],
+    allScenes: ShardCluster[],
     now: number
   ): Array<{ sceneId: string; summary: string; frequency: number }> {
     if (this._anomalyCache && now - this._anomalyCacheAt < this.ANOMALY_CACHE_TTL_MS) {
@@ -686,18 +726,18 @@ export class SpatialMemoryEngine {
    * 이 옵션이 활성되면:
    *   1. 모든 scene 의 token universe 에서 document frequency (# of scenes) 집계
    *   2. DF >= N * dfRatio 인 token 은 extended stopword 로 (상위 scene 에 두루 등장 = filler)
-   *   3. sceneAdj 재계산 시 그 stopword 까지 제외한 토큰만 사용
+   *   3. clusterAdj 재계산 시 그 stopword 까지 제외한 토큰만 사용
    *
    * 결과 (D2' 진단): extended stopword 48 개 제거 + cutoff 0.10 → components 10→15,
    *   largest 13→8. pseudo-bridge 의 약 40% 제거.
    *
    * 기본 비활성 (0) — 기존 동작 유지. production 에서 활성시 설계 결정 필요.
    */
-  private sceneAdjDfRatio = parseFloat(process.env.DOSI_SCENE_ADJ_DF_RATIO ?? '0');
-  private sceneAdjExtendedStop = new Set<string>();
+  private clusterAdjDfRatio = parseFloat(process.env.DOSI_SCENE_ADJ_DF_RATIO ?? '0');
+  private clusterAdjExtendedStop = new Set<string>();
 
   setSceneAdjDfRatio(r: number): void {
-    this.sceneAdjDfRatio = r;
+    this.clusterAdjDfRatio = r;
   }
 
   /**
@@ -716,12 +756,12 @@ export class SpatialMemoryEngine {
   }
   getSceneNetworkSnapshot(): { cutoff: number; edges: number; components: number; largest: number } {
     let edges = 0;
-    for (const adj of this.sceneAdj.values()) edges += adj.size;
+    for (const adj of this.clusterAdj.values()) edges += adj.size;
     edges = edges / 2;
     // connected components
     const visited = new Set<string>();
     const comps: number[] = [];
-    for (const n of this.sceneAdj.keys()) {
+    for (const n of this.clusterAdj.keys()) {
       if (visited.has(n)) continue;
       let size = 0;
       const q = [n];
@@ -729,14 +769,14 @@ export class SpatialMemoryEngine {
       while (q.length > 0) {
         const cur = q.pop()!;
         size++;
-        for (const nb of this.sceneAdj.get(cur) ?? []) {
+        for (const nb of this.clusterAdj.get(cur) ?? []) {
           if (!visited.has(nb)) { visited.add(nb); q.push(nb); }
         }
       }
       comps.push(size);
     }
     comps.sort((a, b) => b - a);
-    return { cutoff: this.sceneAdjCutoff, edges, components: comps.length, largest: comps[0] ?? 0 };
+    return { cutoff: this.clusterAdjCutoff, edges, components: comps.length, largest: comps[0] ?? 0 };
   }
 
   /** DistrictMode 런타임 설정 (A/B 하네스 용). 새 ingest 부터 반영. */
@@ -769,7 +809,7 @@ export class SpatialMemoryEngine {
     streetToShards: ReadonlyMap<string, readonly string[]>;
     streetAdj: ReadonlyMap<string, ReadonlySet<string>>;
     shardToDomain: ReadonlyMap<string, string>;
-    sceneAdj: ReadonlyMap<string, ReadonlySet<string>>;
+    clusterAdj: ReadonlyMap<string, ReadonlySet<string>>;
   } {
     return {
       districtUnits: this.districtUnits,
@@ -778,7 +818,7 @@ export class SpatialMemoryEngine {
       streetToShards: this.streetToShards,
       streetAdj: this.streetAdj,
       shardToDomain: this.shardToDomain,
-      sceneAdj: this.sceneAdj,
+      clusterAdj: this.clusterAdj,
     };
   }
 
@@ -814,21 +854,21 @@ export class SpatialMemoryEngine {
    *
    * @returns shards: score 내림차순, 최대 topK (또는 sibling 추가로 topK 초과 가능)
    *          scores: shardId → 최종 score
-   *          activatedScenes: citation 에 포함된 모든 scene id (MOIM 추론 힌트)
-   *          seedScenes: BM25/vector 가 직접 hit 한 scene id (vs propagated)
+   *          activatedClusters: citation 에 포함된 모든 scene id (MOIM 추론 힌트)
+   *          seedClusters: BM25/vector 가 직접 hit 한 scene id (vs propagated)
    */
   async searchShards(
     query: string,
     topK: number = 50,
     options: {
       includeSceneShards?: boolean;
-      handoffMode?: 'all' | 'anchor' | 'beta' | 'gamma';
+      handoffMode?: 'all' | 'anchor' | 'beta' | 'gamma' | 'street';
     } = {}
   ): Promise<{
     shards: Shard[];
     scores: Map<string, number>;
-    activatedScenes: Set<string>;
-    seedScenes: Set<string>;
+    activatedClusters: Set<string>;
+    seedClusters: Set<string>;
   }> {
     const oldBudget = this.tokenBudget;
     // MAX_SAFE_INTEGER 로 올려 budget winnowing 우회.
@@ -858,14 +898,14 @@ export class SpatialMemoryEngine {
         for (const s of c.shards) scores.set(s.shardId, s.score);
       }
 
-      const activatedScenes = new Set<string>();
-      const seedScenes = new Set<string>();
+      const activatedClusters = new Set<string>();
+      const seedClusters = new Set<string>();
       for (const c of r.citations ?? []) {
-        activatedScenes.add(c.sceneId);
-        if (c.reason === 'seed') seedScenes.add(c.sceneId);
+        activatedClusters.add(c.sceneId);
+        if (c.reason === 'seed') seedClusters.add(c.sceneId);
       }
 
-      return { shards, scores, activatedScenes, seedScenes };
+      return { shards, scores, activatedClusters, seedClusters };
     } finally {
       this.tokenBudget = oldBudget;
     }
@@ -1148,10 +1188,10 @@ export class SpatialMemoryEngine {
       this.store.updateNodeStreet(nodeId, membership);
     }
 
-    // 3b. Street → MaterializedScene (P2-S4 · 2026-04-20).
+    // 3b. Street → Scene (P2-S4 · 2026-04-20).
     //     LPA street label 별로 core(=street members) ∪ halo(=core 와 ≥MIN_CORE_LINK 이웃)
     //     을 묶어 node-region 관점의 scene 으로 정착. 기존 Scene (shard-grouping) 과 병행.
-    this.materializeStreetScenes(nodes, edges);
+    this.materializeScenes(nodes, edges);
 
     // 4. 동(Dong) centroid 벡터 구축 — 쿼리→동 매칭용 (내부 retrieval scope)
     this.dongCentroids.clear();
@@ -1521,20 +1561,20 @@ export class SpatialMemoryEngine {
   // Scene 네트워크 (2026-04-18 · Phase II)
   //
   //   rebuildSpatial 말미에 buildSceneNetwork() 호출.
-  //   scene 쌍의 content token Jaccard ≥ cutoff 이면 sceneAdj 에 기록.
+  //   scene 쌍의 content token Jaccard ≥ cutoff 이면 clusterAdj 에 기록.
   //   resolveContext 가 scenePropagation 모드에 따라 1-hop/2-hop scene 의
   //   member shard 를 candidate pool 에 추가 (감쇠된 weight 로).
   // ─────────────────────────────────────────────────────────────
 
   /** scene content 토큰 추출 (aggregate member shards). extended stopword 옵션 반영. */
-  private _extractSceneTokens(scene: import('./types.js').Scene, shardById: Map<string, Shard>): Set<string> {
+  private _extractSceneTokens(scene: ShardCluster, shardById: Map<string, Shard>): Set<string> {
     const agg = new Set<string>();
     for (const sid of scene.shardIds) {
       const sh = shardById.get(sid);
       if (!sh) continue;
       for (const w of sh.content.toLowerCase().split(/[\s.,!?;:()\[\]{}'"\-_/]+/)) {
         if (w.length < 4 || MODULE_STOPWORDS.has(w)) continue;
-        if (this.sceneAdjExtendedStop.has(w)) continue;
+        if (this.clusterAdjExtendedStop.has(w)) continue;
         agg.add(w);
       }
     }
@@ -1543,10 +1583,10 @@ export class SpatialMemoryEngine {
 
   /** extended stopword 계산 — DF >= N * ratio 인 토큰을 stopword 로 추가. */
   private _computeExtendedStopwords(
-    scenes: import('./types.js').Scene[],
+    scenes: ShardCluster[],
     shardById: Map<string, Shard>
   ): Set<string> {
-    const ratio = this.sceneAdjDfRatio;
+    const ratio = this.clusterAdjDfRatio;
     if (ratio <= 0) return new Set();
     const N = scenes.length;
     if (N === 0) return new Set();
@@ -1583,20 +1623,20 @@ export class SpatialMemoryEngine {
 
   /** scene 네트워크 구축 — rebuildSpatial 에서 호출. */
   buildSceneNetwork(cutoff?: number): void {
-    const c = cutoff ?? this.sceneAdjCutoff;
-    this.sceneAdj.clear();
+    const c = cutoff ?? this.clusterAdjCutoff;
+    this.clusterAdj.clear();
     this.sceneTokenCache.clear();
 
-    const scenes = this.store.getScenes();
+    const scenes = this.store.getShardClusters();
     const shards = this.store.getShards();
     const shardById = new Map(shards.map((s) => [s.id, s] as const));
 
     // D3' — extended stopword 먼저 계산 (dfRatio > 0 일 때만 활성)
-    this.sceneAdjExtendedStop = this._computeExtendedStopwords(scenes, shardById);
+    this.clusterAdjExtendedStop = this._computeExtendedStopwords(scenes, shardById);
 
     // token 캐시 (extended stopword 적용됨)
     for (const sc of scenes) {
-      this.sceneAdj.set(sc.id, new Set());
+      this.clusterAdj.set(sc.id, new Set());
       this.sceneTokenCache.set(sc.id, this._extractSceneTokens(sc, shardById));
     }
 
@@ -1609,8 +1649,8 @@ export class SpatialMemoryEngine {
         const tb = this.sceneTokenCache.get(ids[j])!;
         const jac = this._tokenJaccard(ta, tb);
         if (jac >= c) {
-          this.sceneAdj.get(ids[i])!.add(ids[j]);
-          this.sceneAdj.get(ids[j])!.add(ids[i]);
+          this.clusterAdj.get(ids[i])!.add(ids[j]);
+          this.clusterAdj.get(ids[j])!.add(ids[i]);
           edges++;
         }
       }
@@ -1665,7 +1705,7 @@ export class SpatialMemoryEngine {
   }
 
   /**
-   * Street → MaterializedScene 재료화 (P2-S4 · 2026-04-20).
+   * Street → Scene 재료화 (P2-S4 · 2026-04-20).
    *
    * rebuildSpatial 에서 discoverStreets 직후 호출.
    *   - core       = 같은 LPA street label 을 가진 노드 집합 (street.ts discoverStreets 결과)
@@ -1681,11 +1721,12 @@ export class SpatialMemoryEngine {
    *   1k/66 shards/59 streets → 약 15-25 scene, core 3-79 / halo 0-40.
    *   P2-S5 에서 retrieval 엔드포인트로 사용 A/B 예정.
    */
-  materializeStreetScenes(
+  materializeScenes(
     nodes: ReadonlyArray<GraphNode>,
     edges: ReadonlyArray<import('./types.js').GraphEdge>,
   ): void {
-    this.streetScenes.clear();
+    this.scenesByStreet.clear();
+    this.shardToScenes.clear();
     if (!this.streets) return;
     const MIN_STREET = parseInt(process.env.DOSI_SCENE_MIN_STREET ?? '3', 10);
     const MIN_CORE_LINK = parseInt(process.env.DOSI_SCENE_MIN_CORE_LINK ?? '2', 10);
@@ -1734,12 +1775,18 @@ export class SpatialMemoryEngine {
         const s = nodeShard.get(n);
         if (s) shardIds.add(s);
       }
-      this.streetScenes.set(lbl, {
+      this.scenesByStreet.set(lbl, {
         streetLabel: lbl,
         coreNodes: coreSet,
         haloNodes: haloSet,
         shardIds,
       });
+      // 역인덱스: shard → street labels (P2-S6-A rerank 축 5 · 2026-04-20)
+      for (const sid of shardIds) {
+        const arr = this.shardToScenes.get(sid);
+        if (arr) arr.push(lbl);
+        else this.shardToScenes.set(sid, [lbl]);
+      }
       matCount++;
       sumCore += coreSet.size;
       sumHalo += haloSet.size;
@@ -1756,25 +1803,138 @@ export class SpatialMemoryEngine {
     }
   }
 
-  /** MaterializedScene 조회 (by street label). 없으면 undefined. */
-  getStreetScene(streetLabel: string): MaterializedScene | undefined {
-    return this.streetScenes.get(streetLabel);
+  /** Scene 조회 (by street label). 없으면 undefined. */
+  getSceneByStreet(streetLabel: string): Scene | undefined {
+    return this.scenesByStreet.get(streetLabel);
   }
 
-  /** 전체 MaterializedScene 목록 (진단용). */
-  getAllStreetScenes(): MaterializedScene[] {
-    return Array.from(this.streetScenes.values());
+  /** 전체 Scene 목록 (진단용). */
+  getAllScenes(): Scene[] {
+    return Array.from(this.scenesByStreet.values());
+  }
+
+  /**
+   * Street-scene 단위 citation 그룹 생성 (P2-S6-D · 2026-04-20, sandbox prototype).
+   *
+   * 기존 citation 경로는 `shard.anchorClusterIds[0]` (legacy findOrCreateShardCluster scene) 으로
+   * 그룹화하는데, P2 (address-first) 에서는 Scene (LPA street + halo) 이
+   * 더 분별력 있는 단위. 이 함수는 shardToScenes 역인덱스로 highResShards 를
+   * street label 별로 묶어 SceneCitation[] 을 반환한다.
+   *
+   * 특성:
+   *   - 동일 street 에 속한 shards 는 한 citation 으로 묶임
+   *   - shard 가 multi-street 인 경우 첫 번째 label 로 귀속 (marker 충돌 방지)
+   *   - street 미배정 shard 는 '__orphan__' 버킷으로 모임 (fallback block)
+   *   - sceneSummary: street scene 내부 최고 점수 shard 의 query(우선) 또는 content 선두 60자
+   *   - domain: street 소속 shard 의 최빈 domain (shardToDomain 기반)
+   *   - reason: seedShardSet 과 교집합 있으면 'seed', 아니면 'query_match'
+   *
+   * env `DOSI_CITATION_GROUP=street` 일 때 resolveContext §⑦ 에서 호출.
+   */
+  private buildStreetCitations(
+    highResShards: Shard[],
+    seedShardSet: Set<string>,
+    scoreByShardId: Map<string, number>,
+  ): SceneCitation[] {
+    const byLabel = new Map<string, SceneCitation>();
+    let seedFlags = new Map<string, boolean>(); // label → has seed?
+    for (const shard of highResShards) {
+      const labels = this.shardToScenes.get(shard.id) ?? [];
+      const primaryLabel = labels[0] ?? '__orphan__';
+      let citation = byLabel.get(primaryLabel);
+      if (!citation) {
+        const mscene = primaryLabel !== '__orphan__'
+          ? this.scenesByStreet.get(primaryLabel)
+          : undefined;
+        // 대표 summary: 이 street 의 shard 중 현재 query 에서 점수 최대.
+        //   score 없으면 (street 전체에서 hit 없음) highResShards 중 첫번째 사용.
+        let bestShardId: string | undefined;
+        let bestScore = -Infinity;
+        if (mscene) {
+          for (const sid of mscene.shardIds) {
+            const s = scoreByShardId.get(sid);
+            if (s !== undefined && s > bestScore) {
+              bestScore = s;
+              bestShardId = sid;
+            }
+          }
+        }
+        if (!bestShardId) bestShardId = shard.id;
+        const bestShard = bestShardId === shard.id
+          ? shard
+          : highResShards.find((s) => s.id === bestShardId)
+              ?? this.store.getShards().find((s) => s.id === bestShardId);
+        const base = (bestShard?.query || bestShard?.content) ?? '';
+        const summary = primaryLabel === '__orphan__'
+          ? '(street 미배정 shard)'
+          : base.slice(0, 60) + (base.length > 60 ? '…' : '');
+        // domain: street 구성 shard 의 최빈 (mscene 없으면 shard 자신의 domain).
+        let topDomain: string | undefined;
+        if (mscene) {
+          const tally = new Map<string, number>();
+          for (const sid of mscene.shardIds) {
+            const d = this.shardToDomain.get(sid);
+            if (d) tally.set(d, (tally.get(d) ?? 0) + 1);
+          }
+          topDomain = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+        } else {
+          topDomain = this.shardToDomain.get(shard.id);
+        }
+        citation = {
+          sceneMarker: 0, // 나중에 final sort 후 부여
+          sceneId: primaryLabel === '__orphan__' ? '__orphan__' : `street:${primaryLabel}`,
+          sceneSummary: summary,
+          domain: topDomain,
+          districtId: undefined, // street scene 은 district 개념 독립 — label 전용 생략
+          reason: 'query_match', // 아래서 seed 포함 여부 확인 후 갱신
+          shards: [],
+        };
+        byLabel.set(primaryLabel, citation);
+        seedFlags.set(primaryLabel, false);
+      }
+      if (seedShardSet.has(shard.id)) seedFlags.set(primaryLabel, true);
+      citation.shards.push({
+        shardMarker: citation.shards.length + 1,
+        shardId: shard.id,
+        preview: shard.content.slice(0, 100),
+        createdAt: shard.createdAt,
+        score: scoreByShardId.get(shard.id) ?? 0,
+        // P2-S6-F · 2026-04-20 — street 블록 내 v1 cluster 서브그룹용.
+        //   primary anchor cluster = shard.anchorClusterIds[0]. orphan shard 는 undefined.
+        clusterId: shard.anchorClusterIds?.[0],
+      });
+    }
+    // seed flag 반영
+    for (const [lbl, c] of byLabel) {
+      if (seedFlags.get(lbl)) c.reason = 'seed';
+    }
+    // citation 순서: 각 citation 내부 shard 를 점수 내림차순 정렬 →
+    //   citation 간 순서도 top shard 점수 내림차순. 단 '__orphan__' 은 맨 뒤.
+    const citations = Array.from(byLabel.values());
+    for (const c of citations) {
+      c.shards.sort((a, b) => b.score - a.score);
+      c.shards.forEach((s, idx) => { s.shardMarker = idx + 1; });
+    }
+    citations.sort((a, b) => {
+      if (a.sceneId === '__orphan__') return 1;
+      if (b.sceneId === '__orphan__') return -1;
+      const as = a.shards[0]?.score ?? 0;
+      const bs = b.shards[0]?.score ?? 0;
+      return bs - as;
+    });
+    citations.forEach((c, idx) => { c.sceneMarker = idx + 1; });
+    return citations;
   }
 
   /** scene 에서 N-hop 인접 scene id 집합 얻기 (self 제외). */
-  private _getAdjacentScenes(sceneIds: Iterable<string>, maxHops: number): Set<string> {
+  private _getAdjacentClusters(sceneIds: Iterable<string>, maxHops: number): Set<string> {
     const result = new Set<string>();
     const visited = new Set<string>(sceneIds);
     let frontier = Array.from(sceneIds);
     for (let h = 1; h <= maxHops; h++) {
       const next: string[] = [];
       for (const sid of frontier) {
-        const adj = this.sceneAdj.get(sid);
+        const adj = this.clusterAdj.get(sid);
         if (!adj) continue;
         for (const n of adj) {
           if (visited.has(n)) continue;
@@ -1808,7 +1968,7 @@ export class SpatialMemoryEngine {
   async resolveContext(
     query: string,
     topK = 15,
-    options: { includeSceneShards?: boolean; handoffMode?: 'all' | 'anchor' | 'beta' | 'gamma' } = {}
+    options: { includeSceneShards?: boolean; handoffMode?: 'all' | 'anchor' | 'beta' | 'gamma' | 'street' } = {}
   ): Promise<ResolvedContext> {
     // 2026-04-18 · γ 를 default 로 승격.
     //   검증: Phase B 60Q QA ablation · P0/P1/P2α/P2β 모두 Binary ≥ 0 (monotonic +), 평균 +2.1pp
@@ -1873,29 +2033,29 @@ export class SpatialMemoryEngine {
     //     · seed miss 케이스: propagated 가 tail 에서라도 answer session 을 제공 가능
     // ═══════════════════════════════════════════════════
     let candidateShards = seedCandidates;
-    if (this.scenePropagation !== 'off' && this.sceneAdj.size > 0) {
+    if (this.scenePropagation !== 'off' && this.clusterAdj.size > 0) {
       const seedShardIds = new Set(seedCandidates.map((s) => s.shardId));
       const minSeedScore = Math.min(...seedCandidates.map((s) => s.score));
 
       // seed shard 의 anchor scene 들 (top-5 기준)
-      const seedScenes = new Set<string>();
+      const seedClusters = new Set<string>();
       for (const s of seedCandidates.slice(0, 5)) {
         const sh = shardMap.get(s.shardId);
         if (!sh) continue;
-        for (const scId of (sh.anchorSceneIds ?? [])) seedScenes.add(scId);
+        for (const scId of (sh.anchorClusterIds ?? [])) seedClusters.add(scId);
       }
 
       // N-hop 인접 scene
       const hops = this.scenePropagation === '2hop' ? 2 : 1;
-      const adjacentScenes = this._getAdjacentScenes(seedScenes, hops);
+      const adjacentClusters = this._getAdjacentClusters(seedClusters, hops);
 
       // 인접 scene 의 member shard 를 후보에 추가 (감쇠된 score — seed 최솟값 미만)
       //   propScore = max(minSeedScore * weight, minSeedScore * 0.1) — 하한 보장
       const propScore = Math.max(minSeedScore * this.scenePropagationWeight, minSeedScore * 0.1);
-      const scenes = this.store.getScenes();
+      const scenes = this.store.getShardClusters();
       const sceneById = new Map(scenes.map((sc) => [sc.id, sc] as const));
       const propagated: Array<{ shardId: string; anchorNodeIds: string[]; score: number }> = [];
-      for (const scId of adjacentScenes) {
+      for (const scId of adjacentClusters) {
         const sc = sceneById.get(scId);
         if (!sc) continue;
         for (const memberShardId of sc.shardIds) {
@@ -1917,15 +2077,15 @@ export class SpatialMemoryEngine {
 
     // ═══════════════════════════════════════════════════
     // Phase III · Citation 정보 수집 (2026-04-18 v1.0)
-    //   seedSceneSet : seedCandidates top-10 의 anchor scene → citation reason='seed' 분류 기준.
+    //   seedClusterSet : seedCandidates top-10 의 anchor scene → citation reason='seed' 분류 기준.
     //   adjacentSceneSet : propagation (현재 default off) 으로 들어온 scene → 'adjacent'.
     //   activeScopeShardIds : γ scope (seed + adjacent) — citation 후보 shard 의 우주.
     //   Mode 분기 밖에서 항상 채움 (handoffMode='all' 케이스도 citation 가능).
     // ═══════════════════════════════════════════════════
-    const seedSceneSet = new Set<string>();
+    const seedClusterSet = new Set<string>();
     for (const c of seedCandidates.slice(0, 10)) {
       const sh = shardMap.get(c.shardId);
-      if (sh) for (const scId of (sh.anchorSceneIds ?? [])) seedSceneSet.add(scId);
+      if (sh) for (const scId of (sh.anchorClusterIds ?? [])) seedClusterSet.add(scId);
     }
 
     // ═══════════════════════════════════════════════════
@@ -1938,23 +2098,23 @@ export class SpatialMemoryEngine {
     //   γ (scene_scope): 활성 scene (seed + 1hop) 의 멤버 shard 전체 = scope. 그 안에서
     //                    쿼리 BM25 재랭킹. scene 이 scope 좁힘 + query-aware 선정.
     // ═══════════════════════════════════════════════════
-    if ((handoffMode === 'beta' || handoffMode === 'gamma') && this.sceneAdj.size > 0) {
+    if ((handoffMode === 'beta' || handoffMode === 'gamma') && this.clusterAdj.size > 0) {
       const seedShardIds = new Set(seedCandidates.map((c) => c.shardId));
-      // Phase III: seedSceneSet (Mode 분기 밖에서 미리 계산) 재사용. 중복 제거.
-      const seedScenes = seedSceneSet;
+      // Phase III: seedClusterSet (Mode 분기 밖에서 미리 계산) 재사용. 중복 제거.
+      const seedClusters = seedClusterSet;
       const hops = this.scenePropagation === '2hop' ? 2 : this.scenePropagation === '1hop' ? 1 : 0;
-      const adjacentScenes = hops > 0 ? this._getAdjacentScenes(seedScenes, hops) : new Set<string>();
-      const activeScenes = new Set<string>([...seedScenes, ...adjacentScenes]);
+      const adjacentClusters = hops > 0 ? this._getAdjacentClusters(seedClusters, hops) : new Set<string>();
+      const activeClusters = new Set<string>([...seedClusters, ...adjacentClusters]);
 
       // 쿼리-인지 순위표 (searchShardsOnly 를 더 크게 돌려 BM25 전체 재사용)
       const rankedAll = await this.searchShardsOnly(query, topK * 20);
       const scoreByShard = new Map(rankedAll.map((h) => [h.shardId, h.score] as const));
 
       // 활성 scene 멤버 shard 집합
-      const scenes = this.store.getScenes();
+      const scenes = this.store.getShardClusters();
       const sceneById = new Map(scenes.map((sc) => [sc.id, sc] as const));
       const activeScopeShardIds = new Set<string>();
-      for (const scId of activeScenes) {
+      for (const scId of activeClusters) {
         const sc = sceneById.get(scId);
         if (!sc) continue;
         for (const sid of sc.shardIds) activeScopeShardIds.add(sid);
@@ -1973,10 +2133,10 @@ export class SpatialMemoryEngine {
         if (gammaCandidates.length > 0) candidateShards = gammaCandidates;
       } else {
         // β: seed 유지 + propagated-only scene 마다 query-best 1 개만 추가
-        const propagatedOnlyScenes = [...adjacentScenes].filter((sc) => !seedScenes.has(sc));
+        const propagatedOnlyClusters = [...adjacentClusters].filter((sc) => !seedClusters.has(sc));
         const betaCandidates = [...seedCandidates];
         const addedShardIds = new Set(seedShardIds);
-        for (const scId of propagatedOnlyScenes) {
+        for (const scId of propagatedOnlyClusters) {
           const sc = sceneById.get(scId);
           if (!sc) continue;
           let bestId = '', bestScore = -1;
@@ -1998,6 +2158,47 @@ export class SpatialMemoryEngine {
           }
         }
         candidateShards = betaCandidates;
+      }
+    }
+
+    // ═══════════════════════════════════════════════════
+    // ①-r Handoff mode 'street' (P2-S6-A' · 2026-04-20).
+    //   γ 와 동일 구조 — scope 정의만 다름.
+    //     γ     : seed shard → anchorClusterIds → clusterAdj 1-hop → scope.shardIds
+    //     street: seed shard → shardToScenes → Scene.shardIds (합집합)
+    //   핵심 차이: Scene 은 LPA community + halo 로 경계가 선명, scene
+    //            coverage=100% (1k 측정). Jaccard-based scene 대비 topic coherence 높음.
+    //   scope 안에서 query-aware BM25 재랭크 (rankedAll). seed 외에도 같은 street 의
+    //   다른 shard 가 더 높은 BM25 점수면 그걸 선택 — scope filter 로서 동작.
+    //
+    //   실패 안전장치: scope 이 비어있으면 seedCandidates 유지 (rollback to baseline).
+    // ═══════════════════════════════════════════════════
+    if (handoffMode === 'street' && this.scenesByStreet.size > 0) {
+      const seedStreetLabels = new Set<string>();
+      for (const c of seedCandidates.slice(0, 5)) {
+        const labels = this.shardToScenes.get(c.shardId);
+        if (labels) for (const l of labels) seedStreetLabels.add(l);
+      }
+
+      const scopeShardIds = new Set<string>();
+      for (const lbl of seedStreetLabels) {
+        const sc = this.scenesByStreet.get(lbl);
+        if (!sc) continue;
+        for (const sid of sc.shardIds) scopeShardIds.add(sid);
+      }
+
+      if (scopeShardIds.size > 0) {
+        // 쿼리-인지 전체 순위 (γ 와 동일 패턴)
+        const rankedAll = await this.searchShardsOnly(query, topK * 20);
+        const streetCandidates: Array<{ shardId: string; anchorNodeIds: string[]; score: number }> = [];
+        for (const h of rankedAll) {
+          if (!scopeShardIds.has(h.shardId)) continue;
+          const sh = shardMap.get(h.shardId);
+          if (!sh) continue;
+          streetCandidates.push({ shardId: h.shardId, anchorNodeIds: sh.anchorNodeIds, score: h.score });
+          if (streetCandidates.length >= topK * 3) break;
+        }
+        if (streetCandidates.length > 0) candidateShards = streetCandidates;
       }
     }
 
@@ -2103,13 +2304,13 @@ export class SpatialMemoryEngine {
       // 축 4: scene 소속 — 같은 scene의 shard가 많이 검색됐으면 맥락 수렴.
       //   O(N²) — Phase II γ 검증된 원본 코드. P1 최적화 rollback (2026-04-18).
       if (this.rerankSceneOn && shard) {
-        const sceneIds = shard.anchorSceneIds ?? [];
+        const sceneIds = shard.anchorClusterIds ?? [];
         for (const scId of sceneIds) {
           let sceneHitCount = 0;
           for (const other of candidateShards) {
             if (other.shardId === hit.shardId) continue;
             const otherShard = shardMap.get(other.shardId);
-            if (otherShard && (otherShard.anchorSceneIds ?? []).includes(scId)) {
+            if (otherShard && (otherShard.anchorClusterIds ?? []).includes(scId)) {
               sceneHitCount++;
             }
           }
@@ -2119,6 +2320,13 @@ export class SpatialMemoryEngine {
           }
         }
       }
+
+      // 축 5 (street-scene co-membership) — 2026-04-20 rollback.
+      //   가설: scene-hit@K=93.8% 를 recall 로 전환하려면 co-membership boost 면 됨.
+      //   결과: 1k keyword A/B 에서 r@1 64.6% → 61.5% (−3.1pp), MRR 0.722 → 0.704.
+      //   r@5/r@10 은 동일 (같은 candidate set). 즉 순서만 바뀜, scene-dense shard 가
+      //   정답 shard 를 top-1 에서 밀어냄. Query relevance 가 약해지는 효과.
+      //   진단: 재랭크 axis 로는 scope 확장이 안 됨 → S6-A' 에서 γ-style scope filter 로 전환.
 
       return { ...hit, score: hit.score * (1 + bonus) };
     });
@@ -2142,19 +2350,19 @@ export class SpatialMemoryEngine {
       if (shard) { relevantShards.push(shard); seenShardIds.add(shard.id); }
     }
 
-    // 1) visitedScenes 추적 — gap/anomaly 감지에 필요. 항상 수행.
-    const visitedScenes = new Set<string>();
+    // 1) visitedClusters 추적 — gap/anomaly 감지에 필요. 항상 수행.
+    const visitedClusters = new Set<string>();
     for (const shard of relevantShards) {
-      for (const sceneId of (shard.anchorSceneIds ?? [])) {
-        visitedScenes.add(sceneId);
+      for (const sceneId of (shard.anchorClusterIds ?? [])) {
+        visitedClusters.add(sceneId);
       }
     }
     // 2) sibling shard 당기기 — scene 단위 맥락 확장. 옵션 (벤치 공정성 위해 off 가능).
     //    과거 하드코딩 cap slice(0, 5) 제거. token budget 이 자연 상한.
     if (includeSceneShards) {
       const sceneShards: Shard[] = [];
-      for (const sceneId of visitedScenes) {
-        for (const sibling of this.store.getShardsForScene(sceneId)) {
+      for (const sceneId of visitedClusters) {
+        for (const sibling of this.store.getShardsForCluster(sceneId)) {
           if (!seenShardIds.has(sibling.id)) {
             sceneShards.push(sibling);
             seenShardIds.add(sibling.id);
@@ -2173,20 +2381,20 @@ export class SpatialMemoryEngine {
     // ═══════════════════════════════════════════════════
     if (handoffMode === 'anchor' && this.sceneAnchorShards.size > 0) {
       // 활성 scene 을 seed 우선순위 순으로 수집
-      const activatedScenes: string[] = [];
+      const activatedClusters: string[] = [];
       const seenScenes = new Set<string>();
       for (const shard of relevantShards) {
-        for (const scId of (shard.anchorSceneIds ?? [])) {
+        for (const scId of (shard.anchorClusterIds ?? [])) {
           if (!seenScenes.has(scId)) {
             seenScenes.add(scId);
-            activatedScenes.push(scId);
+            activatedClusters.push(scId);
           }
         }
       }
       // 각 scene 의 anchor shard 수집
       const anchorShards: Shard[] = [];
       const anchorIds = new Set<string>();
-      for (const scId of activatedScenes) {
+      for (const scId of activatedClusters) {
         for (const aid of this.getSceneAnchorShards(scId)) {
           if (anchorIds.has(aid)) continue;
           const sh = shardMap.get(aid);
@@ -2197,7 +2405,7 @@ export class SpatialMemoryEngine {
       relevantShards.length = 0;
       relevantShards.push(...anchorShards);
       if (process.env.DOSI_DEBUG) {
-        console.error(`[dosi-debug] handoff=anchor: ${activatedScenes.length} scenes → ${anchorShards.length} anchor shards`);
+        console.error(`[dosi-debug] handoff=anchor: ${activatedClusters.length} scenes → ${anchorShards.length} anchor shards`);
       }
     }
 
@@ -2216,12 +2424,12 @@ export class SpatialMemoryEngine {
       const digest = this.extractDigest(shard.content);
       if (digest.length < 10) continue;
       // scene에 안착
-      for (const sceneId of (shard.anchorSceneIds ?? [])) {
-        const scene = this.store.getScene(sceneId);
+      for (const sceneId of (shard.anchorClusterIds ?? [])) {
+        const scene = this.store.getShardCluster(sceneId);
         if (scene && scene.summary.length < digest.length) {
           scene.summary = digest;
           scene.updatedAt = Date.now();
-          this.store.addScene(scene);
+          this.store.addShardCluster(scene);
         }
       }
       shard.consolidated = true;
@@ -2366,10 +2574,10 @@ export class SpatialMemoryEngine {
 
     // Gap scene 탐색 — 활성 scene들 사이에 있지만 검색되지 않은 인접 scene
     const gapContext: Array<{ sceneId: string; summary: string; relevance: number }> = [];
-    const allScenes = this.store.getScenes();
+    const allScenes = this.store.getShardClusters();
     const visitedStreets = new Set(activeStreets.map((s) => s.streetId));
     for (const scene of allScenes) {
-      if (visitedScenes.has(scene.id)) continue;
+      if (visitedClusters.has(scene.id)) continue;
       if (!scene.street) continue;
       // 활성 거리의 인접 거리에 있는 scene = gap candidate
       for (const activeStr of visitedStreets) {
@@ -2477,63 +2685,78 @@ export class SpatialMemoryEngine {
     //   marker 부여 규칙:
     //     · scene#N : highResShards 에서 anchor scene 이 처음 등장한 순서 (1..K)
     //     · shard#M : 같은 scene 내부에서 highResShards 등장 순서 (1..L)
-    //   reason: scene id ∈ seedSceneSet → 'seed', else 'query_match'.
+    //   reason: scene id ∈ seedClusterSet → 'seed', else 'query_match'.
     //          'adjacent' 는 propagation 켜진 경우에만 (현재 default off 이므로 미사용).
     //   R-I3 경계: marker 만 prompt 에 노출. UUID 는 ResolvedContext.citations payload 통해 caller 에게.
     // ═══════════════════════════════════════════════════
     const scoreByShardId = new Map<string, number>();
     for (const h of finalShardHits) scoreByShardId.set(h.shardId, h.score);
 
-    const citationByScene = new Map<string, SceneCitation>();
-    let nextSceneMarker = 1;
-    for (const shard of highResShards) {
-      const anchorScenes = shard.anchorSceneIds ?? [];
-      // Shard 가 multi-scene anchored 인 경우: 가장 처음 만난 scene 에만 귀속 (marker 충돌 방지).
-      //   추후 multi-membership UI 가 필요해지면 shardMarker 가 (N1.M, N2.M) 복수 노출되도록 확장.
-      const primarySceneId = anchorScenes[0];
-      if (!primarySceneId) continue;
+    // P2-S6-D · 2026-04-20 · citation grouping axis.
+    //   citation 을 Scene (LPA street) 단위로 그룹 vs legacy (v1 anchorClusterIds[0] 기준).
+    //   #41 (2026-04-20) 이후 production default 는 'street' — buildStreetCitations 경로.
+    //     근거: cg=scene→street Bin +3.4pp / Halluc −3.3pp / Missing −5.0pp (P2-S6-F 적용 후).
+    //   'scene' 은 legacy v1 호환 경로 — `DOSI_CITATION_GROUP=scene` 로 복귀 가능.
+    //   우선순위: instance setter (P2-S6-E ablation) > env > default. getCitationGroup() 참조.
+    const citationGroupMode = this.getCitationGroup();
+    let citations: SceneCitation[];
+    if (citationGroupMode === 'street' && this.scenesByStreet.size > 0) {
+      const seedShardSet = new Set<string>(seedCandidates.map((c) => c.shardId));
+      citations = this.buildStreetCitations(highResShards, seedShardSet, scoreByShardId);
+    } else {
+      const citationByScene = new Map<string, SceneCitation>();
+      let nextSceneMarker = 1;
+      for (const shard of highResShards) {
+        const anchorScenes = shard.anchorClusterIds ?? [];
+        // Shard 가 multi-scene anchored 인 경우: 가장 처음 만난 scene 에만 귀속 (marker 충돌 방지).
+        //   추후 multi-membership UI 가 필요해지면 shardMarker 가 (N1.M, N2.M) 복수 노출되도록 확장.
+        const primarySceneId = anchorScenes[0];
+        if (!primarySceneId) continue;
 
-      let citation = citationByScene.get(primarySceneId);
-      if (!citation) {
-        const scene = this.store.getScene(primarySceneId);
-        if (!scene) continue;
-        // citation district: 이 scene 의 anchor shard 들이 속한 DistrictUnit 중 최빈 1 개.
-        //   (B1 격하 — retrieval 영향 0, citation label 전용. Phase III 2026-04-18 결정.)
-        let citationDistrictId: string | undefined;
-        const districtTally = new Map<string, number>();
-        for (const sid of scene.shardIds) {
-          const did = this.shardToDistrictUnit.get(sid);
-          if (did) districtTally.set(did, (districtTally.get(did) ?? 0) + 1);
+        let citation = citationByScene.get(primarySceneId);
+        if (!citation) {
+          const scene = this.store.getShardCluster(primarySceneId);
+          if (!scene) continue;
+          // citation district: 이 scene 의 anchor shard 들이 속한 DistrictUnit 중 최빈 1 개.
+          //   (B1 격하 — retrieval 영향 0, citation label 전용. Phase III 2026-04-18 결정.)
+          let citationDistrictId: string | undefined;
+          const districtTally = new Map<string, number>();
+          for (const sid of scene.shardIds) {
+            const did = this.shardToDistrictUnit.get(sid);
+            if (did) districtTally.set(did, (districtTally.get(did) ?? 0) + 1);
+          }
+          if (districtTally.size > 0) {
+            citationDistrictId = [...districtTally.entries()].sort((a, b) => b[1] - a[1])[0][0];
+          }
+          const citationDomain = this.shardToDomain.get(primarySceneId)
+            ?? this.shardToDomain.get(scene.shardIds[0] ?? '');
+          citation = {
+            sceneMarker: nextSceneMarker++,
+            sceneId: primarySceneId,
+            sceneSummary: scene.summary,
+            domain: citationDomain,
+            districtId: citationDistrictId,
+            reason: seedClusterSet.has(primarySceneId) ? 'seed' : 'query_match',
+            shards: [],
+          };
+          citationByScene.set(primarySceneId, citation);
         }
-        if (districtTally.size > 0) {
-          citationDistrictId = [...districtTally.entries()].sort((a, b) => b[1] - a[1])[0][0];
-        }
-        const citationDomain = this.shardToDomain.get(primarySceneId)
-          ?? this.shardToDomain.get(scene.shardIds[0] ?? '');
-        citation = {
-          sceneMarker: nextSceneMarker++,
-          sceneId: primarySceneId,
-          sceneSummary: scene.summary,
-          domain: citationDomain,
-          districtId: citationDistrictId,
-          reason: seedSceneSet.has(primarySceneId) ? 'seed' : 'query_match',
-          shards: [],
-        };
-        citationByScene.set(primarySceneId, citation);
+
+        citation.shards.push({
+          shardMarker: citation.shards.length + 1,
+          shardId: shard.id,
+          preview: shard.content.slice(0, 100),
+          createdAt: shard.createdAt,
+          score: scoreByShardId.get(shard.id) ?? 0,
+          // cg=scene 에선 clusterId === primarySceneId. 타입 일관성 목적 주입.
+          clusterId: shard.anchorClusterIds?.[0],
+        });
       }
 
-      citation.shards.push({
-        shardMarker: citation.shards.length + 1,
-        shardId: shard.id,
-        preview: shard.content.slice(0, 100),
-        createdAt: shard.createdAt,
-        score: scoreByShardId.get(shard.id) ?? 0,
-      });
+      citations = [...citationByScene.values()].sort(
+        (a, b) => a.sceneMarker - b.sceneMarker
+      );
     }
-
-    const citations: SceneCitation[] = [...citationByScene.values()].sort(
-      (a, b) => a.sceneMarker - b.sceneMarker
-    );
 
     // shardId → "scene#N:shard#M" lookup (renderer 용).
     const shardMarkerByShardId = new Map<string, string>();
@@ -2548,8 +2771,8 @@ export class SpatialMemoryEngine {
     // ═══════════════════════════════════════════════════
 
     const activeSceneSummaries: string[] = [];
-    for (const sceneId of Array.from(visitedScenes)) {
-      const scene = this.store.getScene(sceneId);
+    for (const sceneId of Array.from(visitedClusters)) {
+      const scene = this.store.getShardCluster(sceneId);
       if (scene) activeSceneSummaries.push(scene.summary);
     }
 
@@ -3334,13 +3557,13 @@ export class SpatialMemoryEngine {
     const shardId = `shard-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     // scene 매칭 또는 생성
-    const anchorSceneIds = this.findOrCreateScene(content, query, shardId);
+    const anchorClusterIds = this.findOrCreateShardCluster(content, query, shardId);
 
     const shard: Shard = {
       id: shardId,
       content,
       anchorNodeIds: anchors,
-      anchorSceneIds,
+      anchorClusterIds,
       query,
       parentShardIds,
       createdAt: Date.now(),
@@ -3349,8 +3572,8 @@ export class SpatialMemoryEngine {
     this.store.addShard(shard);
 
     // scene에 shard 연결
-    for (const sceneId of anchorSceneIds) {
-      this.store.linkShardToScene(shardId, sceneId);
+    for (const sceneId of anchorClusterIds) {
+      this.store.linkShardToCluster(shardId, sceneId);
     }
 
     // P2 (2026-04-18): anomaly cache invalidation — 신규 shard 가 24h window 에 진입.
@@ -3379,14 +3602,14 @@ export class SpatialMemoryEngine {
    *   DOSI_SCENE_MERGE_MIN_TOKENS (default 3)
    *   DOSI_SCENE_MERGE_STOP=off   → legacy 0.3 + no stopword (back-compat)
    */
-  private findOrCreateScene(content: string, query: string, shardId: string): string[] {
-    const scenes = this.store.getScenes();
+  private findOrCreateShardCluster(content: string, query: string, shardId: string): string[] {
+    const scenes = this.store.getShardClusters();
     const matched: string[] = [];
 
     // Legacy mode — 기존 동작 그대로 유지 (AB 비교·rollback 용)
     if (!this.sceneMergeStopOn) {
       const queryTokens = this.tokenize(query + ' ' + content.slice(0, 200));
-      let bestScene: Scene | null = null;
+      let bestScene: ShardCluster | null = null;
       let bestScore = 0;
       for (const scene of scenes) {
         const sceneTokens = new Set(this.tokenize(scene.summary));
@@ -3410,7 +3633,7 @@ export class SpatialMemoryEngine {
 
       // 유효 토픽 토큰이 너무 적으면 무조건 새 scene — "I'm, looking, for..." 만 남은 경우.
       if (queryTopicTokens.size >= this.sceneMergeMinTokens) {
-        let bestScene: Scene | null = null;
+        let bestScene: ShardCluster | null = null;
         let bestScore = 0;
         for (const scene of scenes) {
           if (scene.shardIds.length >= this.sceneMergeMaxShards) continue;
@@ -3443,7 +3666,7 @@ export class SpatialMemoryEngine {
     const street = this.shardToStreet.get(shardId);
     const district = this.shardToDomain.get(shardId);
 
-    const newScene: Scene = {
+    const newScene: ShardCluster = {
       id: `scene-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       summary,
       street,
@@ -3454,7 +3677,7 @@ export class SpatialMemoryEngine {
       updatedAt: Date.now(),
     };
 
-    this.store.addScene(newScene);
+    this.store.addShardCluster(newScene);
     matched.push(newScene.id);
 
     return matched;
@@ -3711,7 +3934,7 @@ export class SpatialMemoryEngine {
     }
 
     // 6. Scene 생성 (먼지 분해 → scene, 노드는 공간 인프라일 뿐)
-    const anchorSceneIds = this.findOrCreateScene(content, query, shardId);
+    const anchorClusterIds = this.findOrCreateShardCluster(content, query, shardId);
 
     // 7. Shard 저장
     //    bulk mode에선 parentShardIds 를 비움 — 서로 무관한 과거 세션들을
@@ -3722,7 +3945,7 @@ export class SpatialMemoryEngine {
       id: shardId,
       content,
       anchorNodeIds: chunkNodeIds,
-      anchorSceneIds,
+      anchorClusterIds,
       query,
       parentShardIds: this._bulkMode ? [] : recent.map((s) => s.id),
       createdAt: Date.now(),
@@ -3764,17 +3987,17 @@ export class SpatialMemoryEngine {
     }
 
     // scene에 shard 연결
-    for (const sceneId of anchorSceneIds) {
-      this.store.linkShardToScene(shardId, sceneId);
+    for (const sceneId of anchorClusterIds) {
+      this.store.linkShardToCluster(shardId, sceneId);
     }
 
     // scene에 공간 노드 기록 (하부 인프라, 추론에는 안 쓰임)
-    for (const sceneId of anchorSceneIds) {
-      const scene = this.store.getScene(sceneId);
+    for (const sceneId of anchorClusterIds) {
+      const scene = this.store.getShardCluster(sceneId);
       if (scene) {
         scene.spatialNodeIds.push(...chunkNodeIds);
         scene.updatedAt = Date.now();
-        this.store.addScene(scene);
+        this.store.addShardCluster(scene);
       }
     }
 

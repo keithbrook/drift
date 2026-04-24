@@ -5,7 +5,7 @@
  * 결과 집계 → JSON + Markdown 리포트.
  */
 
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync, existsSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type {
@@ -15,6 +15,32 @@ import type {
   PromptBuildContext,
   SessionRecord,
 } from './types.js';
+
+// 2026-04-21 · 10k scale 재측정용 런타임 제어 (env-based, API 표면 불변).
+//   ABLATION_ONLY_VARIANTS : "P0,P2_beta_v3" — 이 variant 만 실행 (trim · no-op if empty)
+//   ABLATION_CHECKPOINT    : JSONL 경로 — trial 완료마다 append. 재실행 시 동일 (qid,retr,variant) skip.
+//   ABLATION_CONCURRENCY   : 기본 1 (serial). 8~10 권장. Promise 기반 simple semaphore.
+function parseEnvList(v: string | undefined): Set<string> | null {
+  if (!v) return null;
+  const arr = v.split(',').map((s) => s.trim()).filter(Boolean);
+  return arr.length > 0 ? new Set(arr) : null;
+}
+function createSemaphore(max: number) {
+  let active = 0;
+  const q: Array<() => void> = [];
+  return {
+    async acquire() {
+      if (active < max) { active++; return; }
+      await new Promise<void>((res) => q.push(res));
+      active++;
+    },
+    release() {
+      active--;
+      const next = q.shift();
+      if (next) next();
+    },
+  };
+}
 
 // ─────────────────────────────────────────────────
 // 집계
@@ -140,87 +166,129 @@ export async function runAblation(config: RunConfig): Promise<{
   }
 
   // ── Phase 2: Trial 루프 ──
-  const totalTrials = questions.length * retrievers.length * variants.length;
-  console.log(`\n🧪 Phase 2: Trial 실행 (총 ${totalTrials}회)`);
+  //   2026-04-21 · variant 필터 + checkpoint skip + concurrency 지원 (env-based)
+  const variantFilter = parseEnvList(process.env.ABLATION_ONLY_VARIANTS);
+  const effVariants = variantFilter ? variants.filter((v) => variantFilter.has(v)) : variants;
+  const checkpointPath = process.env.ABLATION_CHECKPOINT?.trim();
+  const concurrency = Math.max(1, parseInt(process.env.ABLATION_CONCURRENCY ?? '1', 10) || 1);
+
+  const done = new Set<string>();
   const trials: TrialResult[] = [];
-  let trialIdx = 0;
+  if (checkpointPath && existsSync(checkpointPath)) {
+    const lines = readFileSync(checkpointPath, 'utf8').split('\n').filter(Boolean);
+    for (const ln of lines) {
+      try {
+        const t = JSON.parse(ln) as TrialResult;
+        done.add(`${t.questionId}::${t.retriever}::${t.variant}`);
+        trials.push(t);
+      } catch {}
+    }
+    console.log(`  [checkpoint] resumed ${trials.length} trials from ${checkpointPath}`);
+  } else if (checkpointPath) {
+    mkdirSync(join(checkpointPath, '..'), { recursive: true });
+  }
+
+  const totalTrials = questions.length * retrievers.length * effVariants.length;
+  console.log(
+    `\n🧪 Phase 2: Trial 실행 (총 ${totalTrials}회, variants=${effVariants.join(',')}, concurrency=${concurrency})`
+  );
+  let trialIdx = done.size;
   let lastLogAt = 0;
-  // 연속 실패 5회 이상이면 조기 중단 (API 키·모델 문제 등 구성 오류 감지)
   let consecutiveFailures = 0;
   const FAIL_ABORT_THRESHOLD = 5;
+  const sem = createSemaphore(concurrency);
 
+  async function runOneTrial(
+    question: (typeof questions)[number],
+    retr: (typeof retrievers)[number],
+    retrResult: { hits: any; scenePromptInternal?: any; sceneSummaries?: any },
+    variant: string
+  ): Promise<TrialResult | null> {
+    const key = `${question.id}::${retr.name}::${variant}`;
+    if (done.has(key)) return null;
+    const ctx: PromptBuildContext = {
+      question,
+      hits: retrResult.hits,
+      sessionsById,
+      scenePromptInternal: retrResult.scenePromptInternal,
+      sceneSummaries: retrResult.sceneSummaries,
+      maxContextTokens,
+    };
+    const trialStart = Date.now();
+    try {
+      const prompt = promptBuilder.build(variant as any, ctx);
+      const gen = await generator.generate({
+        system: prompt.system,
+        user: prompt.user,
+        model: generator.model,
+        temperature: 0,
+        maxTokens: 512,
+      });
+      const verdict = await judge.judge(question, gen.text);
+      const t: TrialResult = {
+        questionId: question.id,
+        questionType: question.type,
+        retriever: retr.name,
+        variant: variant as any,
+        generatedText: gen.text,
+        verdict,
+        promptTokens: gen.inputTokens,
+        outputTokens: gen.outputTokens,
+        generatorCostUsd: gen.costUsd,
+        judgeCostUsd: verdict.costUsd ?? 0,
+        elapsedMs: Date.now() - trialStart,
+      };
+      trials.push(t);
+      done.add(key);
+      if (checkpointPath) appendFileSync(checkpointPath, JSON.stringify(t) + '\n');
+      consecutiveFailures = 0;
+      return t;
+    } catch (err) {
+      consecutiveFailures++;
+      const msg = (err as Error).message;
+      console.error(`  ⚠️ trial 실패 [${retr.name}/${variant}/${question.id}]: ${msg}`);
+      if (consecutiveFailures >= FAIL_ABORT_THRESHOLD) {
+        console.error(`\n❌ 연속 ${FAIL_ABORT_THRESHOLD}회 trial 실패 — 조기 중단.`);
+        throw new Error(`Aborted after ${FAIL_ABORT_THRESHOLD} consecutive failures.`);
+      }
+      return null;
+    }
+  }
+
+  const trialPromises: Promise<unknown>[] = [];
   for (const question of questions) {
     for (const retr of retrievers) {
-      let retrResult;
+      // variant 전부 skip 이면 retrieve 도 건너뜀
+      const needed = effVariants.filter((v) => !done.has(`${question.id}::${retr.name}::${v}`));
+      if (needed.length === 0) { trialIdx += effVariants.length; continue; }
+      let retrResult: any;
       try {
         retrResult = await retr.retrieve(question, topK);
       } catch (err) {
         console.error(`  ⚠️ retrieve 실패 [${retr.name}/${question.id}]: ${(err as Error).message}`);
         continue;
       }
-
-      const ctx: PromptBuildContext = {
-        question,
-        hits: retrResult.hits,
-        sessionsById,
-        scenePromptInternal: retrResult.scenePromptInternal,
-        sceneSummaries: retrResult.sceneSummaries,
-        maxContextTokens,
-      };
-
-      for (const variant of variants) {
-        trialIdx++;
-        const trialStart = Date.now();
-        try {
-          const prompt = promptBuilder.build(variant, ctx);
-          const gen = await generator.generate({
-            system: prompt.system,
-            user: prompt.user,
-            model: generator.model,
-            temperature: 0,
-            maxTokens: 512,
-          });
-          const verdict = await judge.judge(question, gen.text);
-
-          trials.push({
-            questionId: question.id,
-            questionType: question.type,
-            retriever: retr.name,
-            variant,
-            generatedText: gen.text,
-            verdict,
-            promptTokens: gen.inputTokens,
-            outputTokens: gen.outputTokens,
-            generatorCostUsd: gen.costUsd,
-            judgeCostUsd: verdict.costUsd ?? 0,
-            elapsedMs: Date.now() - trialStart,
-          });
-          consecutiveFailures = 0;
-        } catch (err) {
-          consecutiveFailures++;
-          const msg = (err as Error).message;
-          console.error(`  ⚠️ trial 실패 [${retr.name}/${variant}/${question.id}]: ${msg}`);
-          if (consecutiveFailures >= FAIL_ABORT_THRESHOLD) {
-            console.error(`\n❌ 연속 ${FAIL_ABORT_THRESHOLD}회 trial 실패 — 조기 중단.`);
-            console.error(`   최근 에러: ${msg}`);
-            console.error(`   체크리스트:`);
-            console.error(`   · API 키가 리터럴 "sk-ant-..." 가 아닌 실제 값인지 ($ANTHROPIC_API_KEY)`);
-            console.error(`   · 모델 ID가 유효한지 (--gen-model / --judge-model)`);
-            console.error(`   · 계정 크레딧·권한`);
-            throw new Error(`Aborted after ${FAIL_ABORT_THRESHOLD} consecutive failures.`);
-          }
-        }
-
-        // 진행률 로그 (5초마다 혹은 5% 단위)
-        if (verbose || Date.now() - lastLogAt > 5000 || trialIdx % Math.max(1, Math.floor(totalTrials / 20)) === 0) {
-          const pct = ((trialIdx / totalTrials) * 100).toFixed(1);
-          const costSoFar = trials.reduce((s, t) => s + t.generatorCostUsd + t.judgeCostUsd, 0);
-          console.log(`  [${trialIdx}/${totalTrials}] ${pct}% · $${costSoFar.toFixed(3)}`);
-          lastLogAt = Date.now();
-        }
+      for (const variant of effVariants) {
+        if (done.has(`${question.id}::${retr.name}::${variant}`)) continue;
+        await sem.acquire();
+        const p = runOneTrial(question, retr, retrResult, variant)
+          .then((t) => {
+            if (t) {
+              trialIdx++;
+              if (verbose || Date.now() - lastLogAt > 5000 || trialIdx % Math.max(1, Math.floor(totalTrials / 20)) === 0) {
+                const pct = ((trialIdx / totalTrials) * 100).toFixed(1);
+                const costSoFar = trials.reduce((s, t2) => s + t2.generatorCostUsd + t2.judgeCostUsd, 0);
+                console.log(`  [${trialIdx}/${totalTrials}] ${pct}% · $${costSoFar.toFixed(3)}`);
+                lastLogAt = Date.now();
+              }
+            }
+          })
+          .finally(() => sem.release());
+        trialPromises.push(p);
       }
     }
   }
+  await Promise.all(trialPromises);
 
   // ── Phase 3: 집계 + 저장 ──
   const groups = groupAggregate(trials);
