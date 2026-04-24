@@ -20,7 +20,7 @@ import type {
 } from './types.js';
 import { JsonStore } from './storage.js';
 import { EmbeddingIndex, embed, cosineSimilarity } from './embedding.js';
-import { chunkSync, chunkWithEmbedding, inferDomain } from './chunker.js';
+import { chunkSync, chunkWithEmbedding, inferDomain, inferDomainDistribution } from './chunker.js';
 import { assignAllAddresses, addressDecay } from './address.js';
 import { discoverStreets, streetDecay, buildAdjSet } from './street.js';
 import { placeByEmbedding, placeBySpatialContext, clusterToDong } from './placement.js';
@@ -2407,31 +2407,19 @@ export class SpatialMemoryEngine {
     //   'spatial 데이터 있어도 retrieval 에 반영 안 됨' 상태 → 이 knob 으로
     //   데이터가 실제 signal 이 되는지 빠르게 검증.
     const addrBoostMult = parseFloat(process.env.DOSI_ADDRESS_BOOST_MULT ?? '1.0');
-    let predictedDomain: string | null = null;
-    let predictedDistrict: string | null = null;
-    const allNodesForAddr = addrBoostMult > 1.0 ? this.store.getNodes() : [];
+    // 2026-04-24 · multi-domain soft boost.
+    //   Hard boost (single winner) 는 domain overlap 케이스에서 net negative
+    //   (10k 측정 −1.6pp @ mult=1.5). Soft: query 의 top-K domain 을 rank
+    //   감쇠로 scoring. shard domain 이 rank r 에 있으면 fractionalMult 적용.
+    //   top-3: rank 1 → full mult, rank 2 → 0.5 × (mult-1)+1, rank 3 → 0.25 × .
+    const queryDomainRanks = new Map<string, number>(); // domain → factor (0~1)
     if (addrBoostMult > 1.0) {
-      // 2026-04-24 · query-independent domain predictor 도입.
-      //   이전: seed top-10 majority vote → seed 의 오류가 boost 로 증폭되는 circular.
-      //   지금: inferDomain(query) 로 **seed 와 무관하게** query 의 domain 예측.
-      //   동일 classifier 가 ingest 시 shard 에도 적용되므로 coherent address space.
-      predictedDomain = inferDomain(query);
-
-      // district 는 seed 기반 유지 (query 에서 직접 infer 하려면 별도 classifier
-      // 필요 — 아직 도입 안 함). seed majority 로 2nd-level 추정.
-      const distVote = new Map<string, number>();
-      for (const c of candidateShards.slice(0, 10)) {
-        const sh = shardMap.get(c.shardId);
-        if (!sh) continue;
-        for (const nid of (sh.anchorNodeIds ?? [])) {
-          const n = allNodesForAddr.find((x) => x.id === nid);
-          if (n?.address?.districtId) distVote.set(n.address.districtId, (distVote.get(n.address.districtId) ?? 0) + 1);
-        }
-      }
-      let maxDist = 0;
-      for (const [k, v] of distVote) if (v > maxDist) { maxDist = v; predictedDistrict = k; }
+      const dist = inferDomainDistribution(query);
+      const top3 = dist.slice(0, 3);
+      const factors = [1.0, 0.5, 0.25];
+      top3.forEach((d, idx) => queryDomainRanks.set(d.domain, factors[idx]));
       if (process.env.DOSI_DEBUG) {
-        console.error(`[dosi-debug] addr-boost: predDomain=${predictedDomain} (from inferDomain) predDist=${predictedDistrict} mult=${addrBoostMult}`);
+        console.error(`[dosi-debug] addr-boost soft: top3=${top3.map(d=>d.domain+':'+d.score).join(',')} mult=${addrBoostMult}`);
       }
     }
 
@@ -2543,19 +2531,17 @@ export class SpatialMemoryEngine {
       //   정답 shard 를 top-1 에서 밀어냄. Query relevance 가 약해지는 효과.
       //   진단: 재랭크 axis 로는 scope 확장이 안 됨 → S6-A' 에서 γ-style scope filter 로 전환.
 
-      // 2026-04-24 · Spatial-primary address boost (option B).
-      //   shard 의 address 가 query 의 예측 주소와 일치하면 score × MULT.
+      // 2026-04-24 · Multi-domain soft boost (option A).
+      //   query 의 top-3 domain rank 에 따라 fractional multiplier 적용.
+      //   top 1 → full addrBoostMult · top 2 → halfway · top 3 → quarter · 외 → 1.0.
       let addrMult = 1.0;
-      if (addrBoostMult > 1.0 && (predictedDomain || predictedDistrict)) {
+      if (addrBoostMult > 1.0 && queryDomainRanks.size > 0) {
         const shHitDomain = this.shardToDomain.get(hit.shardId);
-        const shHitNodes = shard?.anchorNodeIds ?? [];
-        let matchesDomain = shHitDomain === predictedDomain;
-        let matchesDistrict = false;
-        for (const nid of shHitNodes) {
-          const n = allNodesForAddr.find((x) => x.id === nid);
-          if (n?.address?.districtId === predictedDistrict) { matchesDistrict = true; break; }
+        if (shHitDomain) {
+          const factor = queryDomainRanks.get(shHitDomain) ?? 0;
+          // factor=1.0 → full mult, factor=0 → 1.0 (no boost), linear between.
+          addrMult = 1.0 + factor * (addrBoostMult - 1.0);
         }
-        if (matchesDomain || matchesDistrict) addrMult = addrBoostMult;
       }
       return { ...hit, score: hit.score * (1 + bonus) * addrMult };
     });

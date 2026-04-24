@@ -178,6 +178,23 @@ export function splitSentences(text: string): string[] {
 
 // ── 도메인 추론 ─────────────────────────────────
 
+/**
+ * 텍스트 → top-K domain 분포 (keyword score 순위).
+ *   2026-04-24 · multi-domain soft boost 실험용. single-winner inferDomain 의
+ *   brittle 한 hard-filter 를 soft 로 대체.
+ *   반환: [{domain, score}] · score desc · 모든 non-zero 반환 (caller 가 top-K 선택).
+ */
+export function inferDomainDistribution(text: string): Array<{ domain: string; score: number }> {
+  const lower = text.toLowerCase();
+  const results: Array<{ domain: string; score: number }> = [];
+  for (const [domain, kws] of Object.entries(DOMAIN_KEYWORDS)) {
+    const score = kws.filter((kw) => lower.includes(kw)).length;
+    if (score > 0) results.push({ domain, score });
+  }
+  results.sort((a, b) => b.score - a.score);
+  return results;
+}
+
 /** 텍스트에서 도메인 추론 — 키워드 매칭 기반. */
 export function inferDomain(text: string): string {
   const lower = text.toLowerCase();
