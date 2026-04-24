@@ -516,6 +516,17 @@ export class SpatialMemoryEngine {
   private edgeExtensionTopK = parseInt(process.env.DOSI_EDGE_EXTENSION_TOPK ?? '10', 10);
   private edgeExtensionWeight = parseFloat(process.env.DOSI_EDGE_EXTENSION_WEIGHT ?? '0.3');
   private edgeExtensionMinW = parseFloat(process.env.DOSI_EDGE_EXTENSION_MIN_W ?? '1.0');
+  /**
+   * 2026-04-24 · Pilot 1 · Graph RAG 방향 실험
+   *   'token'     = 현 default · buildCrossShardEdges 의 shared-token edges 사용
+   *                 (Phase 3 에서 실효 0 확인)
+   *   'embedding' = shard-shard cosine similarity · BM25 와 orthogonal 한
+   *                 semantic signal 테스트. shardEmbeddingIndex 필요.
+   * user 비전 (shard-as-node + emergent scene entity) 에 정합한 edge 축 실험.
+   */
+  private edgeKind: 'token' | 'embedding' =
+    (process.env.DOSI_EDGE_KIND as 'token' | 'embedding') ?? 'token';
+  private edgeExtensionMinCosine = parseFloat(process.env.DOSI_EDGE_EXTENSION_MIN_COSINE ?? '0.5');
 
   /**
    * Scene merge 정책 (2026-04-20 P1'-A · scene 형성 재설계).
@@ -2123,70 +2134,110 @@ export class SpatialMemoryEngine {
     //   seed shards 의 cross-shard edges 로 연결된 shards 를 candidate 에 추가.
     //   per-seed Top-K + decay score 로 noise 억제.
     //   scene-level propagation (①-p) 과 독립적으로 동작 — 둘 다 off 가 default.
+    //
+    //   2026-04-24 Pilot 1 · edgeKind 분기:
+    //     'token'     — shared-token edges (buildCrossShardEdges, BM25 와 redundant)
+    //     'embedding' — shard-shard cosine (semantic, BM25 와 orthogonal 시도)
     // ═══════════════════════════════════════════════════
     if (this.edgeExtension !== 'off' && candidateShards.length > 0) {
       const seedShardIds = new Set(candidateShards.map((s) => s.shardId));
       const minSeedScore = Math.min(...candidateShards.map((s) => s.score));
       const propScore = Math.max(minSeedScore * this.edgeExtensionWeight, minSeedScore * 0.1);
 
-      // node → shard 매핑 (edges 가 node-level 이라 shard 로 변환 필요)
-      const allNodes = this.store.getNodes();
-      const nodeToShard = new Map<string, string>();
-      for (const n of allNodes) {
-        if (n.sourceShardId) nodeToShard.set(n.id, n.sourceShardId);
-      }
-
-      // 각 seed shard 별로 edge 로 닿는 non-seed shard 수집 + weight 집계
-      //   perSeedReached: seedShardId → reachedShardId → totalWeight
+      // perSeedReached: seedShardId → reachedShardId → totalWeight
+      //   두 edgeKind 경로 모두 이 형식으로 수렴. 이후 top-K 필터 / aggregation 공통.
       const perSeedReached = new Map<string, Map<string, number>>();
-      const edges = this.store.getEdges();
-      for (const e of edges) {
-        const srcShard = nodeToShard.get(e.source);
-        const dstShard = nodeToShard.get(e.target);
-        if (!srcShard || !dstShard || srcShard === dstShard) continue;
-        const w = e.weight ?? 1;
-        if (w < this.edgeExtensionMinW) continue;
-        // undirected: seed→non-seed 또는 non-seed→seed 둘 다 체크
-        if (seedShardIds.has(srcShard) && !seedShardIds.has(dstShard)) {
-          let m = perSeedReached.get(srcShard);
-          if (!m) { m = new Map(); perSeedReached.set(srcShard, m); }
-          m.set(dstShard, (m.get(dstShard) ?? 0) + w);
+
+      if (this.edgeKind === 'embedding' && this.shardEmbeddingReady) {
+        // ── 임베딩 경로 ── shard-level cosine similarity 로 edges 즉석 계산.
+        //   shardEmbeddingIndex 의 vectors 는 chunk 단위 key · shardChunkToShard
+        //   로 shard-대표 vector 선택 (첫 chunk). 한 shard 에 여러 chunk 있어도 첫
+        //   것만 사용 — simplicity 우선 (평균화는 후속 실험).
+        const vectors = this.shardEmbeddingIndex.getVectors();
+        const shardVec = new Map<string, Float32Array>();
+        for (const [chunkId, vec] of vectors) {
+          const sId = this.shardChunkToShard.get(chunkId) ?? chunkId;
+          if (!shardVec.has(sId)) shardVec.set(sId, vec);
         }
-        if (seedShardIds.has(dstShard) && !seedShardIds.has(srcShard)) {
-          let m = perSeedReached.get(dstShard);
-          if (!m) { m = new Map(); perSeedReached.set(dstShard, m); }
-          m.set(srcShard, (m.get(srcShard) ?? 0) + w);
+
+        const shardVecEntries = [...shardVec.entries()];
+        for (const seed of candidateShards) {
+          const seedVec = shardVec.get(seed.shardId);
+          if (!seedVec) continue;
+          const scored: Array<[string, number]> = [];
+          for (const [sid, v] of shardVecEntries) {
+            if (seedShardIds.has(sid)) continue;
+            const cs = cosineSimilarity(seedVec, v);
+            if (cs < this.edgeExtensionMinCosine) continue;
+            scored.push([sid, cs]);
+          }
+          scored.sort((a, b) => b[1] - a[1]);
+          const topK = scored.slice(0, this.edgeExtensionTopK);
+          const mReached = new Map<string, number>();
+          for (const [sid, cs] of topK) mReached.set(sid, cs);
+          perSeedReached.set(seed.shardId, mReached);
+        }
+      } else {
+        // ── 토큰 경로 (default) ── buildCrossShardEdges 의 shared-token edges.
+        const allNodes = this.store.getNodes();
+        const nodeToShard = new Map<string, string>();
+        for (const n of allNodes) {
+          if (n.sourceShardId) nodeToShard.set(n.id, n.sourceShardId);
+        }
+        const edges = this.store.getEdges();
+        for (const e of edges) {
+          const srcShard = nodeToShard.get(e.source);
+          const dstShard = nodeToShard.get(e.target);
+          if (!srcShard || !dstShard || srcShard === dstShard) continue;
+          const w = e.weight ?? 1;
+          if (w < this.edgeExtensionMinW) continue;
+          if (seedShardIds.has(srcShard) && !seedShardIds.has(dstShard)) {
+            let m = perSeedReached.get(srcShard);
+            if (!m) { m = new Map(); perSeedReached.set(srcShard, m); }
+            m.set(dstShard, (m.get(dstShard) ?? 0) + w);
+          }
+          if (seedShardIds.has(dstShard) && !seedShardIds.has(srcShard)) {
+            let m = perSeedReached.get(dstShard);
+            if (!m) { m = new Map(); perSeedReached.set(dstShard, m); }
+            m.set(srcShard, (m.get(srcShard) ?? 0) + w);
+          }
         }
       }
 
       // per-seed Top-K 필터 후 globally dedup · weight sum
-      //   reachedGlobal: shardId → aggregated weight (여러 seed 에서 reach 시 합산)
+      //   token 경로는 아직 per-seed top-K 적용 안 함 (embedding 은 이미 적용).
       const reachedGlobal = new Map<string, number>();
-      for (const [_seedId, reachedMap] of perSeedReached) {
-        const topK = [...reachedMap.entries()]
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, this.edgeExtensionTopK);
+      for (const [, reachedMap] of perSeedReached) {
+        const topK = this.edgeKind === 'embedding'
+          ? [...reachedMap.entries()]
+          : [...reachedMap.entries()]
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, this.edgeExtensionTopK);
         for (const [reachedId, w] of topK) {
           reachedGlobal.set(reachedId, (reachedGlobal.get(reachedId) ?? 0) + w);
         }
       }
 
       // candidate 에 추가 (이미 seed 에 있으면 skip)
+      //   embedding 경로는 cosine 값이 이미 의미 있어서 score 차등 부여 가능.
       const extended: Array<{ shardId: string; anchorNodeIds: string[]; score: number }> = [];
-      for (const [reachedId, _w] of reachedGlobal) {
+      for (const [reachedId, w] of reachedGlobal) {
         if (seedShardIds.has(reachedId)) continue;
         const sh = shardMap.get(reachedId);
         if (!sh) continue;
+        const scaled = this.edgeKind === 'embedding'
+          ? propScore * (0.5 + 0.5 * Math.min(w / Math.max(1, this.edgeExtensionTopK), 1))
+          : propScore;
         extended.push({
           shardId: reachedId,
           anchorNodeIds: sh.anchorNodeIds,
-          score: propScore,
+          score: scaled,
         });
       }
       if (extended.length > 0) {
         candidateShards = [...candidateShards, ...extended];
         if (process.env.DOSI_DEBUG) {
-          console.error(`[dosi-debug] edge-extension: +${extended.length} shards (from ${perSeedReached.size} seeds, topK=${this.edgeExtensionTopK}, minW=${this.edgeExtensionMinW})`);
+          console.error(`[dosi-debug] edge-extension (${this.edgeKind}): +${extended.length} shards (from ${perSeedReached.size} seeds, topK=${this.edgeExtensionTopK})`);
         }
       }
     }
