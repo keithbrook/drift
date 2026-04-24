@@ -381,6 +381,12 @@ async function main() {
     const retT0 = Date.now();
     const resolveK = Math.max(args.topK * 3, 15);
 
+    // 2026-04-24 실험 4 · per-query dump (type 별 분석용).
+    //   env DOSI_PER_QUERY_DUMP=<path> 이면 JSONL 로 append.
+    //   line: {qid, type, variant, hit1, hit5, hit10, expected[], got[]}
+    const perQueryDumpPath = process.env.DOSI_PER_QUERY_DUMP;
+    const perQueryDumpLines: string[] = [];
+
   for (let qi = 0; qi < questions.length; qi++) {
     const q = questions[qi];
     const rt0 = performance.now();
@@ -428,6 +434,21 @@ async function main() {
         });
       }
     }
+    if (perQueryDumpPath) {
+      perQueryDumpLines.push(JSON.stringify({
+        qid: q.id,
+        type: q.type,
+        variant: variant.label,
+        rank: firstHitRank,
+        hit1: firstHitRank === 1,
+        hit5: firstHitRank > 0 && firstHitRank <= 5,
+        hit10: firstHitRank > 0 && firstHitRank <= 10,
+      }));
+    }
+    // 원본 if-else 종결용 blank block — if 블록이 닫혀있으므로 추가 블록 불필요.
+    if (false) {
+      /* placeholder */
+    }
     if ((qi + 1) % Math.max(1, Math.floor(questions.length / 20)) === 0) {
       process.stdout.write(
         `    [${qi + 1}/${questions.length}] recall@5=${(hit5 / (qi + 1) * 100).toFixed(0)}% · p50=${quantile([...latencies].sort((a, b) => a - b), 0.5).toFixed(0)}ms\r`
@@ -435,6 +456,10 @@ async function main() {
     }
   }
   const retMs = Date.now() - retT0;
+  // 2026-04-24 실험 4 · per-query dump append (JSONL).
+  if (perQueryDumpPath && perQueryDumpLines.length > 0) {
+    fs.appendFileSync(perQueryDumpPath, perQueryDumpLines.join('\n') + '\n');
+  }
   console.log(''); // 줄바꿈
   const rssAfterRet = rss();
   const lsorted = [...latencies].sort((a, b) => a - b);
