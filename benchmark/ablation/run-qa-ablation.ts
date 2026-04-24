@@ -164,13 +164,13 @@ async function main() {
   // 2026-04-20 P2-S6-E · citation grouping axis
   //   --citation-group scene,street → 각 retrieval × 각 그룹 모드 조합으로 retriever 생성.
   //   retrieve 호출 직전에 engine.setCitationGroup(cg) → ctor-env 버그 회피.
-  //   미지정 시 env DOSI_CITATION_GROUP 또는 'street' (2026-04-20 #41 production default).
+  //   미지정 시 env DOSI_CITATION_GROUP 또는 'scene' (2026-04-24 · S5 halo regression 으로 롤백).
   const cgArg = args.indexOf('--citation-group');
   const citationGroupModes: Array<'scene' | 'street'> =
     cgArg >= 0
       ? args[cgArg + 1].split(',').map((s) => s.trim())
           .filter((m): m is 'scene' | 'street' => m === 'scene' || m === 'street')
-      : [((process.env.DOSI_CITATION_GROUP as 'scene' | 'street') ?? 'street')];
+      : [((process.env.DOSI_CITATION_GROUP as 'scene' | 'street') ?? 'scene')];
 
   // 데이터 선택
   const dataFile =
@@ -227,13 +227,13 @@ async function main() {
       for (const hf of handoffModes) {
         for (const cg of citationGroupModes) {
           // 2026-04-20 #41 · singleAxes 는 "축을 안 건드린 production-default 조합" 을 의미.
-          //   cg default 가 'scene' → 'street' 로 바뀌었으므로 해당 check 도 'street' 로 업데이트.
-          //   이전 v1 호환 path 는 `alpha_dosi_off_sp-off_hf-all_cg-scene` 로 verbose naming.
+          //   2026-04-24 · cg default 를 S5 halo regression 으로 'street' → 'scene' 롤백.
+          //   따라서 singleAxes 의 cg 체크도 'scene' 으로 복귀.
           const singleAxes =
             districtModes.length === 1 && mode === 'off' &&
             scenePropModes.length === 1 && sp === 'off' &&
             handoffModes.length === 1 && hf === 'all' &&
-            citationGroupModes.length === 1 && cg === 'street';
+            citationGroupModes.length === 1 && cg === 'scene';
           const name = singleAxes
             ? 'alpha_dosi'                             // 단일 baseline 호환 (production default)
             : `alpha_dosi_${mode}_sp-${sp}_hf-${hf}_cg-${cg}`;

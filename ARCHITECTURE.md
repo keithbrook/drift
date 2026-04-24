@@ -983,7 +983,7 @@ NEXT-SESSION-PROMPT §2.A 의 MOIM handoff format 재논의 항목 구현. defau
 **구현:**
 - `RenderOptions.layout: 'flat' | 'scene-grouped'` (prompt-renderer.ts).
 - `DOSI_PROMPT_LAYOUT` env 로 override 가능. **default `scene-grouped`** (2026-04-20 #41 채택).
-- `DOSI_CITATION_GROUP` env 로 citation 축 override 가능. **default `street`** (2026-04-20 #41).
+- `DOSI_CITATION_GROUP` env 로 citation 축 override 가능. **default `scene`** (2026-04-24 · S5 halo regression 으로 `street` 에서 롤백).
 - P2-S6-F (#40): street citation 내 v1 cluster 서브그룹 렌더링 — 같은 street 안에 여러 토픽 (예: "선물 정리" + "카라멜 베이킹") 이 섞일 때 `##### A./B.` 서브헤더로 분리. 이 rendering fix 로 cg=street 의 Halluc 회귀가 −3.3pp 로 역전됨.
 - V3 에서는 citation 순서 (sceneMarker 오름) 를 scene 섹션 순서로 사용. Shard marker 가 scene 헤더 하위에서 `[shard#M]` 로 축약 (scene 은 헤더가 표시).
 - Multi-scene anchor 로 citation 에서 누락된 high-res shard 는 "#### 부가 맥락 (non-primary scene)" 블록에 fallback 렌더 — 원문 소실 방지.

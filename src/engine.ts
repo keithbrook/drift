@@ -638,11 +638,16 @@ export class SpatialMemoryEngine {
     this.citationGroupOverride = mode;
   }
   getCitationGroup(): 'scene' | 'street' {
-    // 2026-04-20 #41 · default 'street' 채택. 근거:
-    //   P2_beta_v3 cg=scene→street 에서 Bin +3.4pp / Halluc −3.3pp / Missing −5.0pp.
-    //   P2-S6-F (#40) cluster 서브그룹 렌더링이 street grouping 의 semantic 혼재를 해소.
+    // 2026-04-24 · default 'scene' 으로 롤백. 근거:
+    //   P2-S5 materializeStreetScenes 도입 후 cg=street 이 --sample 에서 Bin
+    //   51.7% → 41.7% (−10pp), Missing 20.0% → 36.7% (+16.7pp) 회귀.
+    //   SE=6.4pp (N=60) 기준 명백한 regression. 원인은 halo 흡수 폭증
+    //   (10k scale 에서 avg 2.1 → 37.0). cg=scene 은 같은 구간에서 noise 수준.
+    //   pre-S5 (#41, 2026-04-20) 에서는 street 이 scene 보다 3.4pp 앞섰으나
+    //   SE 안. 롤백 시 실질 손실 없음.
+    //   근본 수정 (street halo Top-K clip) 은 follow-up (docs/NEXT-SESSION-2026-04-22.md §A).
     //   env DOSI_CITATION_GROUP='scene'|'street' 로 override 가능.
-    return this.citationGroupOverride ?? ((process.env.DOSI_CITATION_GROUP as 'scene' | 'street') ?? 'street');
+    return this.citationGroupOverride ?? ((process.env.DOSI_CITATION_GROUP as 'scene' | 'street') ?? 'scene');
   }
 
   // NOTE: rerankCoherenceOn · rerankCityOn · rerankAncestryOn · rerankRecencyOn
@@ -2694,9 +2699,10 @@ export class SpatialMemoryEngine {
 
     // P2-S6-D · 2026-04-20 · citation grouping axis.
     //   citation 을 Scene (LPA street) 단위로 그룹 vs legacy (v1 anchorClusterIds[0] 기준).
-    //   #41 (2026-04-20) 이후 production default 는 'street' — buildStreetCitations 경로.
-    //     근거: cg=scene→street Bin +3.4pp / Halluc −3.3pp / Missing −5.0pp (P2-S6-F 적용 후).
-    //   'scene' 은 legacy v1 호환 경로 — `DOSI_CITATION_GROUP=scene` 로 복귀 가능.
+    //   2026-04-24 · production default 를 'scene' 으로 롤백. 근거:
+    //     P2-S5 materializeStreetScenes 이후 'street' 경로가 halo 폭증으로 Bin
+    //     −10pp / Missing +16.7pp 회귀 (ablation-2026-04-21T01-53-19 vs 2026-04-20T18-05-49).
+    //   'street' 경로는 유지 (DOSI_CITATION_GROUP=street 또는 setCitationGroup('street') 로 opt-in).
     //   우선순위: instance setter (P2-S6-E ablation) > env > default. getCitationGroup() 참조.
     const citationGroupMode = this.getCitationGroup();
     let citations: SceneCitation[];
