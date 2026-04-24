@@ -138,6 +138,15 @@ export async function createAlphaRetriever(
       const r1 = Date.now();
       await engine.rebuildSpatial();
       console.error(`  [alpha] rebuildSpatial 완료 (${((Date.now() - r1) / 1000).toFixed(1)}s)`);
+      // 5b) 2026-04-24 · flushStore 재호출 (persist fix).
+      //      rebuildSpatial 이 updateNodeAddress/updateNodeStreet 을 N 회
+      //      scheduleSave('graph') debounce 로만 등록 → process timeout/종료 시
+      //      debounce flush 누락 → persist 에 address/street 필드 0 저장 (10k
+      //      확정). 명시 flush 로 해결.
+      console.error(`  [alpha] flushStore (post-spatial) 시작`);
+      const fs1 = Date.now();
+      engine.flushStore();
+      console.error(`  [alpha] flushStore (post-spatial) 완료 (${((Date.now() - fs1) / 1000).toFixed(1)}s)`);
       // 6) DistrictRegistry 현황 (2026-04-18 Phase I)
       const snap = engine.getDistrictRegistrySnapshot();
       console.error(

@@ -349,6 +349,11 @@ async function main() {
     }
     console.error(`  [ingest] rebuildSpatial…`);
     await engine.rebuildSpatial();
+    // 2026-04-24 · rebuildSpatial 이후 flushStore 재호출 — updateNodeAddress/
+    //   updateNodeStreet 이 scheduleSave('graph') debounce 로만 등록되어 process
+    //   종료 시 debounce flush 누락 → persist 에 address/street 0 저장 버그 수정.
+    console.error(`  [ingest] flushStore (post-spatial)…`);
+    engine.flushStore();
   }
 
   const ingMs = Date.now() - ingT0;
