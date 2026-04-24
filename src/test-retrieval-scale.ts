@@ -76,12 +76,17 @@ function parseArgs(): Args {
   };
 }
 
-// ── Phase 0 variants — 단일 init + 4 configs ─────────
+// ── Phase 0 variants — 단일 init + 5 configs ─────────
+//   2026-04-24 Phase 1 (Fix 4) — 'street' 추가.
+//   handoffMode='street' 는 engine.ts line 2194 에 구현된 street scope filter.
+//   materializeScenes (halo clip 포함) + scenesByStreet 사용. 이전까지 scale bench
+//   variant 에 포함 안 됐던 경로.
 const VARIANTS: Array<{ label: string; includeSceneShards: boolean; handoffMode: 'all' | 'anchor' | 'beta' | 'gamma' | 'street' }> = [
   { label: 'baseline',      includeSceneShards: false, handoffMode: 'all' },
   { label: 'sceneOn',       includeSceneShards: true,  handoffMode: 'all' },
   { label: 'sceneOn+anchor',includeSceneShards: true,  handoffMode: 'anchor' },
   { label: 'anchor',        includeSceneShards: false, handoffMode: 'anchor' },
+  { label: 'street',        includeSceneShards: true,  handoffMode: 'street' },
 ];
 
 // ── 1. 스케일 → 세션 수 매핑 ─────────────────────────
