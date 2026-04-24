@@ -2407,24 +2407,25 @@ export class SpatialMemoryEngine {
     //   'spatial 데이터 있어도 retrieval 에 반영 안 됨' 상태 → 이 knob 으로
     //   데이터가 실제 signal 이 되는지 빠르게 검증.
     const addrBoostMult = parseFloat(process.env.DOSI_ADDRESS_BOOST_MULT ?? '1.0');
-    // 2026-04-24 · Boost mode 선택. 이전 실험 결과:
-    //   'domain' = multi-domain soft boost (mult=1.1 @10k: r@5 +0.6pp, street +0.9pp)
-    //   'scene'  = (실험 2 · user 비전 · scene=emergent entity) seed top-10 의 scene
-    //              vote → top-3 scenes 에 rank 감쇠 factor. domain 보다 granular
-    //              (510 scenes vs 12 domains) → signal 정밀도 ↑ 기대.
-    //   'both'   = 둘 다 적용하고 max factor 사용.
-    const boostMode = (process.env.DOSI_BOOST_MODE ?? 'domain') as 'domain' | 'scene' | 'both';
+    // 2026-04-24 · Boost mode 선택.
+    //   'domain'    = multi-domain soft boost (top-3 keyword rank)
+    //   'scene'     = scene primary filter (user 비전, top-3 seed scenes rank decay)
+    //   'placement' = (실험 3) 2D 좌표 proximity. query seed centroid 와의 거리 기반 boost
+    //   'both'      = domain + scene 중 max
+    //   'all'       = domain + scene + placement 중 max
+    const boostMode = (process.env.DOSI_BOOST_MODE ?? 'domain') as 'domain' | 'scene' | 'placement' | 'both' | 'all';
     const queryDomainRanks = new Map<string, number>(); // domain → factor (0~1)
     const querySceneRanks = new Map<string, number>();  // sceneId → factor (0~1)
+    let queryCentroid: { x: number; y: number } | null = null;  // placement boost 용
+    let placementNodeMap: Map<string, { x: number; y: number }> | null = null;
     if (addrBoostMult > 1.0) {
-      if (boostMode === 'domain' || boostMode === 'both') {
+      if (boostMode === 'domain' || boostMode === 'both' || boostMode === 'all') {
         const dist = inferDomainDistribution(query);
         const top3 = dist.slice(0, 3);
         const factors = [1.0, 0.5, 0.25];
         top3.forEach((d, idx) => queryDomainRanks.set(d.domain, factors[idx]));
       }
-      if (boostMode === 'scene' || boostMode === 'both') {
-        // seed top-10 의 anchorSceneIds majority → top-3 scenes
+      if (boostMode === 'scene' || boostMode === 'both' || boostMode === 'all') {
         const sceneVote = new Map<string, number>();
         for (const c of candidateShards.slice(0, 10)) {
           const sh = shardMap.get(c.shardId);
@@ -2436,8 +2437,25 @@ export class SpatialMemoryEngine {
         const topScenes = [...sceneVote.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
         const factors = [1.0, 0.5, 0.25];
         topScenes.forEach(([sc, _], idx) => querySceneRanks.set(sc, factors[idx]));
+      }
+      if (boostMode === 'placement' || boostMode === 'all') {
+        // 실험 3 · 2D 좌표 proximity. query 의 seed top-10 평균 (x,y) = query centroid.
+        //   candidate shard 의 anchorNodes 평균 (x,y) = shard centroid.
+        //   거리 d ∈ [0, √2], factor = max(0, 1 - d × 2).  d=0 → factor=1, d≥0.5 → 0.
+        const _allNodes = this.store.getNodes();
+        placementNodeMap = new Map(_allNodes.map((n) => [n.id, { x: n.x, y: n.y }]));
+        let sumX = 0, sumY = 0, count = 0;
+        for (const c of candidateShards.slice(0, 10)) {
+          const sh = shardMap.get(c.shardId);
+          if (!sh) continue;
+          for (const nid of (sh.anchorNodeIds ?? [])) {
+            const p = placementNodeMap.get(nid);
+            if (p) { sumX += p.x; sumY += p.y; count++; }
+          }
+        }
+        if (count > 0) queryCentroid = { x: sumX / count, y: sumY / count };
         if (process.env.DOSI_DEBUG) {
-          console.error(`[dosi-debug] scene-boost: topScenes=${topScenes.map(([s,c])=>s+':'+c).join(',')} mode=${boostMode} mult=${addrBoostMult}`);
+          console.error(`[dosi-debug] placement-boost: queryCentroid=${queryCentroid ? queryCentroid.x.toFixed(2)+','+queryCentroid.y.toFixed(2) : 'null'} mode=${boostMode} mult=${addrBoostMult}`);
         }
       }
     }
@@ -2550,10 +2568,7 @@ export class SpatialMemoryEngine {
       //   정답 shard 를 top-1 에서 밀어냄. Query relevance 가 약해지는 효과.
       //   진단: 재랭크 axis 로는 scope 확장이 안 됨 → S6-A' 에서 γ-style scope filter 로 전환.
 
-      // 2026-04-24 · Multi-axis soft boost (실험 2: scene primary filter).
-      //   boostMode=domain : queryDomainRanks 만 사용
-      //   boostMode=scene  : querySceneRanks 만 사용 (scene=emergent entity · user 비전)
-      //   boostMode=both   : max(domain, scene) factor 사용
+      // 2026-04-24 · Multi-axis soft boost · domain / scene / placement 중 max factor.
       let addrFactor = 0;
       if (addrBoostMult > 1.0) {
         if (queryDomainRanks.size > 0) {
@@ -2566,6 +2581,22 @@ export class SpatialMemoryEngine {
         if (querySceneRanks.size > 0 && shard) {
           for (const scId of (shard.anchorClusterIds ?? [])) {
             const f = querySceneRanks.get(scId) ?? 0;
+            if (f > addrFactor) addrFactor = f;
+          }
+        }
+        // Placement: query centroid 와 shard centroid 사이 euclidean distance.
+        if (queryCentroid && placementNodeMap && shard) {
+          let sumX = 0, sumY = 0, count = 0;
+          for (const nid of (shard.anchorNodeIds ?? [])) {
+            const p = placementNodeMap.get(nid);
+            if (p) { sumX += p.x; sumY += p.y; count++; }
+          }
+          if (count > 0) {
+            const cx = sumX / count, cy = sumY / count;
+            const dx = cx - queryCentroid.x, dy = cy - queryCentroid.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            // d ∈ [0, √2 ≈ 1.41], factor: d=0 → 1.0, d=0.5 → 0.0, d>0.5 → 0
+            const f = Math.max(0, 1 - dist * 2);
             if (f > addrFactor) addrFactor = f;
           }
         }
