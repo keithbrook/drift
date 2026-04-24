@@ -35,7 +35,7 @@ import path from 'node:path';
 
 // ── 0. CLI 파싱 ─────────────────────────────────────
 interface Args {
-  scale: '1k' | '10k' | '50k' | '100k';
+  scale: '1k' | '3k' | '5k' | '10k' | '50k' | '100k';
   mode: 'keyword' | 'llm' | 'hybrid';
   data: string;
   persist?: string;
@@ -52,8 +52,8 @@ function parseArgs(): Args {
     return i >= 0 && i + 1 < argv.length ? argv[i + 1] : d;
   };
   const scaleRaw = get('--scale', '1k')!;
-  if (!['1k', '10k', '50k', '100k'].includes(scaleRaw)) {
-    throw new Error(`--scale 는 1k|10k|50k|100k 중 하나여야 함. 받음: ${scaleRaw}`);
+  if (!['1k', '3k', '5k', '10k', '50k', '100k'].includes(scaleRaw)) {
+    throw new Error(`--scale 는 1k|3k|5k|10k|50k|100k 중 하나여야 함. 받음: ${scaleRaw}`);
   }
   const modeRaw = get('--mode', process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword')!;
   if (!['keyword', 'llm', 'hybrid'].includes(modeRaw)) {
@@ -89,6 +89,8 @@ const VARIANTS: Array<{ label: string; includeSceneShards: boolean; handoffMode:
 //   → chunks/session ≈ 15.6. 이 비율 기준으로 노드 수 역산.
 const SCALE_TO_SESSIONS: Record<Args['scale'], number> = {
   '1k': 65,       // ~1000 nodes
+  '3k': 195,      // ~3k nodes  (3x 1k)
+  '5k': 325,      // ~5k nodes  (5x 1k)
   '10k': 640,     // ~10k nodes
   '50k': 3200,    // ~50k nodes
   '100k': 6400,   // ~100k nodes (s_cleaned 19k 세션 중 1/3)

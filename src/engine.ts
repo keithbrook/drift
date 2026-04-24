@@ -1721,6 +1721,10 @@ export class SpatialMemoryEngine {
    * 환경변수:
    *   DOSI_SCENE_MIN_STREET     : 이 size 이상 street 만 materialize (default 3)
    *   DOSI_SCENE_MIN_CORE_LINK  : halo 흡수 기준 — core 와 최소 edge 수 (default 2)
+   *   DOSI_SCENE_HALO_TOPK      : halo 상한 (default 10 · 0 = unlimited, pre-2026-04-24 동작)
+   *                               2026-04-24 · 10k scale 에서 halo 가 super-linear (avg 2.1→37.0)
+   *                               로 폭증 → citation block bloat + LLM attention 분산.
+   *                               link-count desc 로 top-K 만 유지.
    *
    * 프로토타입 실증:
    *   1k/66 shards/59 streets → 약 15-25 scene, core 3-79 / halo 0-40.
@@ -1735,6 +1739,7 @@ export class SpatialMemoryEngine {
     if (!this.streets) return;
     const MIN_STREET = parseInt(process.env.DOSI_SCENE_MIN_STREET ?? '3', 10);
     const MIN_CORE_LINK = parseInt(process.env.DOSI_SCENE_MIN_CORE_LINK ?? '2', 10);
+    const HALO_TOPK = parseInt(process.env.DOSI_SCENE_HALO_TOPK ?? '10', 10);
 
     // 인접 리스트 (street.ts 재사용)
     const adj = buildAdjSet(edges);
@@ -1766,10 +1771,17 @@ export class SpatialMemoryEngine {
           candidateLinks.set(n, (candidateLinks.get(n) ?? 0) + 1);
         }
       }
-      const haloSet = new Set<string>();
+      // MIN_CORE_LINK 필터 → link-count desc 정렬 → top-K.
+      // HALO_TOPK=0 일 때는 unlimited (pre-2026-04-24 동작 · ablation 용).
+      const filteredHalo: Array<[string, number]> = [];
       for (const [n, cnt] of candidateLinks) {
-        if (cnt >= MIN_CORE_LINK) haloSet.add(n);
+        if (cnt >= MIN_CORE_LINK) filteredHalo.push([n, cnt]);
       }
+      if (HALO_TOPK > 0 && filteredHalo.length > HALO_TOPK) {
+        filteredHalo.sort((a, b) => b[1] - a[1]);
+        filteredHalo.length = HALO_TOPK;
+      }
+      const haloSet = new Set<string>(filteredHalo.map(([n]) => n));
       // shard 집합 = core ∪ halo 가 걸친 distinct shard
       const shardIds = new Set<string>();
       for (const n of coreSet) {
@@ -1800,7 +1812,8 @@ export class SpatialMemoryEngine {
 
     if (matCount > 0) {
       console.error(
-        `[dosi] street scenes materialized: ${matCount} (min_street=${MIN_STREET}, min_core_link=${MIN_CORE_LINK}) · ` +
+        `[dosi] street scenes materialized: ${matCount} ` +
+        `(min_street=${MIN_STREET}, min_core_link=${MIN_CORE_LINK}, halo_topk=${HALO_TOPK}) · ` +
         `avg core=${(sumCore / matCount).toFixed(1)}, halo=${(sumHalo / matCount).toFixed(1)}, shards=${(sumShards / matCount).toFixed(1)}`
       );
     } else {
