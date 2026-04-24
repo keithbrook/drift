@@ -493,6 +493,31 @@ export class SpatialMemoryEngine {
   private scenePropagationWeight = parseFloat(process.env.DOSI_SCENE_PROP_WEIGHT ?? '0.3');
 
   /**
+   * Fix 3 · 2026-04-24 · Shard-level edge extension (Layer B 정식 구현).
+   *
+   * 설계: seed shards 에서 cross-shard edges 를 따라 연결된 shards 를 candidate
+   *       pool 에 **추가**. scene-level propagation (clusterAdj Jaccard) 와 달리
+   *       shard-level edge weight 를 직접 사용 → 의미-실재적 (semantically grounded)
+   *       인접 탐색. Phase 1/2 측정에서 rerank weight 나 scene propagation 으로
+   *       r@5 을 못 올린 이유는 candidate pool 자체가 고정됐기 때문 → Fix 3 가 pool
+   *       확장 수단.
+   *
+   * Noise 제어: per-seed top-K · decay score · weight threshold 로 원치 않은
+   *            shard 유입 억제.
+   *
+   * Env:
+   *   DOSI_EDGE_EXTENSION       : 'off' | '1hop' (default 'off')
+   *   DOSI_EDGE_EXTENSION_TOPK  : seed 마다 추가할 최대 shard 수 (default 10)
+   *   DOSI_EDGE_EXTENSION_WEIGHT: propScore = minSeedScore × weight (default 0.3)
+   *   DOSI_EDGE_EXTENSION_MIN_W : edge weight 최소 임계 (default 1.0)
+   */
+  private edgeExtension: 'off' | '1hop' =
+    (process.env.DOSI_EDGE_EXTENSION as 'off' | '1hop') ?? 'off';
+  private edgeExtensionTopK = parseInt(process.env.DOSI_EDGE_EXTENSION_TOPK ?? '10', 10);
+  private edgeExtensionWeight = parseFloat(process.env.DOSI_EDGE_EXTENSION_WEIGHT ?? '0.3');
+  private edgeExtensionMinW = parseFloat(process.env.DOSI_EDGE_EXTENSION_MIN_W ?? '1.0');
+
+  /**
    * Scene merge 정책 (2026-04-20 P1'-A · scene 형성 재설계).
    *
    * 배경: variant-divergence diag (50 scenes / 641 shards) 에서 scene 형성 붕괴
@@ -2090,6 +2115,79 @@ export class SpatialMemoryEngine {
       }
       if (propagated.length > 0) {
         candidateShards = [...seedCandidates, ...propagated];
+      }
+    }
+
+    // ═══════════════════════════════════════════════════
+    // ①-r Fix 3 · 2026-04-24 · Shard-level edge extension (Layer B 정식 구현)
+    //   seed shards 의 cross-shard edges 로 연결된 shards 를 candidate 에 추가.
+    //   per-seed Top-K + decay score 로 noise 억제.
+    //   scene-level propagation (①-p) 과 독립적으로 동작 — 둘 다 off 가 default.
+    // ═══════════════════════════════════════════════════
+    if (this.edgeExtension !== 'off' && candidateShards.length > 0) {
+      const seedShardIds = new Set(candidateShards.map((s) => s.shardId));
+      const minSeedScore = Math.min(...candidateShards.map((s) => s.score));
+      const propScore = Math.max(minSeedScore * this.edgeExtensionWeight, minSeedScore * 0.1);
+
+      // node → shard 매핑 (edges 가 node-level 이라 shard 로 변환 필요)
+      const allNodes = this.store.getNodes();
+      const nodeToShard = new Map<string, string>();
+      for (const n of allNodes) {
+        if (n.sourceShardId) nodeToShard.set(n.id, n.sourceShardId);
+      }
+
+      // 각 seed shard 별로 edge 로 닿는 non-seed shard 수집 + weight 집계
+      //   perSeedReached: seedShardId → reachedShardId → totalWeight
+      const perSeedReached = new Map<string, Map<string, number>>();
+      const edges = this.store.getEdges();
+      for (const e of edges) {
+        const srcShard = nodeToShard.get(e.source);
+        const dstShard = nodeToShard.get(e.target);
+        if (!srcShard || !dstShard || srcShard === dstShard) continue;
+        const w = e.weight ?? 1;
+        if (w < this.edgeExtensionMinW) continue;
+        // undirected: seed→non-seed 또는 non-seed→seed 둘 다 체크
+        if (seedShardIds.has(srcShard) && !seedShardIds.has(dstShard)) {
+          let m = perSeedReached.get(srcShard);
+          if (!m) { m = new Map(); perSeedReached.set(srcShard, m); }
+          m.set(dstShard, (m.get(dstShard) ?? 0) + w);
+        }
+        if (seedShardIds.has(dstShard) && !seedShardIds.has(srcShard)) {
+          let m = perSeedReached.get(dstShard);
+          if (!m) { m = new Map(); perSeedReached.set(dstShard, m); }
+          m.set(srcShard, (m.get(srcShard) ?? 0) + w);
+        }
+      }
+
+      // per-seed Top-K 필터 후 globally dedup · weight sum
+      //   reachedGlobal: shardId → aggregated weight (여러 seed 에서 reach 시 합산)
+      const reachedGlobal = new Map<string, number>();
+      for (const [_seedId, reachedMap] of perSeedReached) {
+        const topK = [...reachedMap.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, this.edgeExtensionTopK);
+        for (const [reachedId, w] of topK) {
+          reachedGlobal.set(reachedId, (reachedGlobal.get(reachedId) ?? 0) + w);
+        }
+      }
+
+      // candidate 에 추가 (이미 seed 에 있으면 skip)
+      const extended: Array<{ shardId: string; anchorNodeIds: string[]; score: number }> = [];
+      for (const [reachedId, _w] of reachedGlobal) {
+        if (seedShardIds.has(reachedId)) continue;
+        const sh = shardMap.get(reachedId);
+        if (!sh) continue;
+        extended.push({
+          shardId: reachedId,
+          anchorNodeIds: sh.anchorNodeIds,
+          score: propScore,
+        });
+      }
+      if (extended.length > 0) {
+        candidateShards = [...candidateShards, ...extended];
+        if (process.env.DOSI_DEBUG) {
+          console.error(`[dosi-debug] edge-extension: +${extended.length} shards (from ${perSeedReached.size} seeds, topK=${this.edgeExtensionTopK}, minW=${this.edgeExtensionMinW})`);
+        }
       }
     }
 
