@@ -2283,12 +2283,23 @@ export class SpatialMemoryEngine {
       const shard = shardMap.get(hit.shardId);
       let bonus = 0;
 
+      // 2026-04-24 · Fix 2: rerank axis weight 를 env 로 노출.
+      //   각 axis 의 default 는 과거 튜닝값 그대로. 3x/5x 로 올려서 Layer C 신호가
+      //   실효적으로 방향성 있는지 확인 (실효 positive 면 주요 lever, negative 면 weight
+      //   하향 · off 후보).
+      const W_COHERENCE = parseFloat(process.env.DOSI_RERANK_COHERENCE_W ?? '0.5');
+      const W_CITY      = parseFloat(process.env.DOSI_RERANK_CITY_W      ?? '0.2');
+      const W_ANCESTRY  = parseFloat(process.env.DOSI_RERANK_ANCESTRY_W  ?? '0.15');
+      const W_RECENCY   = parseFloat(process.env.DOSI_RERANK_RECENCY_W   ?? '0.10');
+      // scene axis (아래 축 4) 는 기존 하드코딩 0.10 → env W_SCENE.
+      const W_SCENE     = parseFloat(process.env.DOSI_RERANK_SCENE_W     ?? '0.10');
+
       // 축 1: 공간 coherence (street) — hasSpatial 전제
       if (this.rerankCoherenceOn && hasSpatial) {
         const st = this.shardToStreet.get(hit.shardId);
         if (st) {
           const density = effectiveStreetCount.get(st) ?? 0;
-          if (density >= 2) bonus += Math.min(density / candidateShards.length, 0.3) * 0.5;
+          if (density >= 2) bonus += Math.min(density / candidateShards.length, 0.3) * W_COHERENCE;
         }
       }
 
@@ -2297,7 +2308,7 @@ export class SpatialMemoryEngine {
         const city = this.shardToDomain.get(hit.shardId);
         if (city) {
           const cityDensity = cityCount.get(city) ?? 0;
-          if (cityDensity >= 3) bonus += Math.min(cityDensity / candidateShards.length, 0.3) * 0.2;
+          if (cityDensity >= 3) bonus += Math.min(cityDensity / candidateShards.length, 0.3) * W_CITY;
         }
       }
 
@@ -2307,7 +2318,7 @@ export class SpatialMemoryEngine {
         if (descCount > 0) {
           // log 정규화: 1→0.33, 3→0.53, 7→0.67, 15→0.78
           const ancestryScore = Math.min(1, Math.log2(descCount + 1) / 4);
-          bonus += ancestryScore * 0.15; // 가중 0.15
+          bonus += ancestryScore * W_ANCESTRY;
         }
       }
 
@@ -2316,7 +2327,7 @@ export class SpatialMemoryEngine {
         const ageMs = Math.max(0, now - shard.createdAt);
         const halfLifeMs = 24 * 60 * 60 * 1000; // 24시간
         const recencyScore = Math.exp(-0.693 * ageMs / halfLifeMs);
-        bonus += recencyScore * 0.10; // 가중 0.10
+        bonus += recencyScore * W_RECENCY;
       }
 
       // 축 4: scene 소속 — 같은 scene의 shard가 많이 검색됐으면 맥락 수렴.
@@ -2333,7 +2344,7 @@ export class SpatialMemoryEngine {
             }
           }
           if (sceneHitCount >= 2) {
-            bonus += Math.min(sceneHitCount / candidateShards.length, 0.2) * 0.10;
+            bonus += Math.min(sceneHitCount / candidateShards.length, 0.2) * W_SCENE;
             break; // 가장 강한 scene 1개만
           }
         }
