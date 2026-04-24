@@ -155,6 +155,23 @@ signal-noise ratio 의 reflection.
 
 ## 4. 아직 남은 것
 
+### 4.0 ⚠️ Bar 70% 자체의 정당성 (2026-04-24 재검토 필요)
+
+`test-retrieval-scale.ts:491` 의 `RECALL_MIN = 0.70` 은 **내부 self-imposed
+heuristic** 이지 외부 기준 아님. 주석상 "무제한 세션 메모리 상용화 주장 검증"
+이 근거. 재검토 필요한 이유:
+
+- LongMemEval 원 논문 baseline 과 대조 안 됨. 학계 표준 숫자 확인 필요.
+- QA 지표 와 mismatch 가능성. 예: #41 production 당시 1k 에서 recall 80% · Bin
+  51.7% 였고, 현재 10k 67.5% recall 로 Bin 을 직접 측정하면 여전히 40~50% 일 수
+  있음. 즉 bar 는 **product outcome** 으로 재정의가 합리적.
+- Per-type 편차 큼: multi-session 76.7% (bar 통과), single-session-preference
+  33.3%. 평균 70% 보다 **type-conditional sufficiency** 가 실용적.
+
+→ 다음 세션 open question: (1) LongMemEval paper baseline 조회 (2) QA ablation
+60Q (~$1.3) 로 현재 67.5% recall 의 downstream 영향 직접 측정 (3) type-conditional
+bar 재정의.
+
 ### 4.1 Bar 70% 까지 −2.5pp 추가 gap
 
 - fine sweep: mult=1.05 · 1.08 시도 가능
