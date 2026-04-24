@@ -2398,6 +2398,43 @@ export class SpatialMemoryEngine {
       if (city) cityCount.set(city, (cityCount.get(city) ?? 0) + 1);
     }
 
+    // 2026-04-24 · Spatial-primary boost (option B).
+    //   설계: query 의 "예측 주소" = seed top-10 의 domain/districtId majority vote.
+    //   후보 shard 의 address 가 예측과 일치하면 score × MULT.
+    //   MULT=1.0 이면 no-op (기본). MULT > 1 에서만 boost 작동.
+    //
+    //   목적: address signal 의 실효 강도를 직접 측정. 오늘까지 모든 실험이
+    //   'spatial 데이터 있어도 retrieval 에 반영 안 됨' 상태 → 이 knob 으로
+    //   데이터가 실제 signal 이 되는지 빠르게 검증.
+    const addrBoostMult = parseFloat(process.env.DOSI_ADDRESS_BOOST_MULT ?? '1.0');
+    let predictedDomain: string | null = null;
+    let predictedDistrict: string | null = null;
+    const allNodesForAddr = addrBoostMult > 1.0 ? this.store.getNodes() : [];
+    if (addrBoostMult > 1.0) {
+      // 2026-04-24 · query-independent domain predictor 도입.
+      //   이전: seed top-10 majority vote → seed 의 오류가 boost 로 증폭되는 circular.
+      //   지금: inferDomain(query) 로 **seed 와 무관하게** query 의 domain 예측.
+      //   동일 classifier 가 ingest 시 shard 에도 적용되므로 coherent address space.
+      predictedDomain = inferDomain(query);
+
+      // district 는 seed 기반 유지 (query 에서 직접 infer 하려면 별도 classifier
+      // 필요 — 아직 도입 안 함). seed majority 로 2nd-level 추정.
+      const distVote = new Map<string, number>();
+      for (const c of candidateShards.slice(0, 10)) {
+        const sh = shardMap.get(c.shardId);
+        if (!sh) continue;
+        for (const nid of (sh.anchorNodeIds ?? [])) {
+          const n = allNodesForAddr.find((x) => x.id === nid);
+          if (n?.address?.districtId) distVote.set(n.address.districtId, (distVote.get(n.address.districtId) ?? 0) + 1);
+        }
+      }
+      let maxDist = 0;
+      for (const [k, v] of distVote) if (v > maxDist) { maxDist = v; predictedDistrict = k; }
+      if (process.env.DOSI_DEBUG) {
+        console.error(`[dosi-debug] addr-boost: predDomain=${predictedDomain} (from inferDomain) predDist=${predictedDistrict} mult=${addrBoostMult}`);
+      }
+    }
+
     // 자기장 전파
     const effectiveStreetCount = new Map<string, number>();
     for (const [st, cnt] of Array.from(streetCount.entries())) {
@@ -2506,7 +2543,21 @@ export class SpatialMemoryEngine {
       //   정답 shard 를 top-1 에서 밀어냄. Query relevance 가 약해지는 효과.
       //   진단: 재랭크 axis 로는 scope 확장이 안 됨 → S6-A' 에서 γ-style scope filter 로 전환.
 
-      return { ...hit, score: hit.score * (1 + bonus) };
+      // 2026-04-24 · Spatial-primary address boost (option B).
+      //   shard 의 address 가 query 의 예측 주소와 일치하면 score × MULT.
+      let addrMult = 1.0;
+      if (addrBoostMult > 1.0 && (predictedDomain || predictedDistrict)) {
+        const shHitDomain = this.shardToDomain.get(hit.shardId);
+        const shHitNodes = shard?.anchorNodeIds ?? [];
+        let matchesDomain = shHitDomain === predictedDomain;
+        let matchesDistrict = false;
+        for (const nid of shHitNodes) {
+          const n = allNodesForAddr.find((x) => x.id === nid);
+          if (n?.address?.districtId === predictedDistrict) { matchesDistrict = true; break; }
+        }
+        if (matchesDomain || matchesDistrict) addrMult = addrBoostMult;
+      }
+      return { ...hit, score: hit.score * (1 + bonus) * addrMult };
     });
 
     const finalShardHits = reranked

@@ -24,13 +24,111 @@ const SIMILARITY_THRESHOLD = 0.5;
 
 // ── 도메인 추론 규칙 ────────────────────────────
 
+// 2026-04-24 · Domain dict 확장. 6 → 12 domain · ~100 → ~500 keywords.
+//   배경: 10k LongMemEval 에서 52% "general" fallback 쏠림 → domain 축의
+//   signal 약함 → spatial paradigm 의 1차원이 이미 부실. 기존 카테고리 확장 +
+//   새 카테고리 (finance · food · shopping · home · relationships · entertainment)
+//   추가. query 와 shard 동일 classifier 사용 → boost 의 circular dependency 해소.
 const DOMAIN_KEYWORDS: Record<string, string[]> = {
-  tech: ['code', 'programming', 'python', 'javascript', 'api', 'database', 'bug', 'deploy', 'server', 'git', 'algorithm', 'framework', 'compile', 'debug', 'docker', 'linux', '코드', '서버', '배포', '디버그', '프로그래밍'],
-  health: ['exercise', 'diet', 'sleep', 'health', 'doctor', 'medicine', 'yoga', 'meditation', 'workout', 'gym', 'weight', 'running', 'marathon', '운동', '건강', '식단', '수면', '병원', '자전거'],
-  travel: ['travel', 'flight', 'hotel', 'restaurant', 'city', 'country', 'trip', 'vacation', 'airport', 'tourist', 'beach', '여행', '비행', '호텔', '관광'],
-  learning: ['study', 'learn', 'course', 'book', 'reading', 'language', 'practice', 'exam', 'university', 'lecture', '공부', '학습', '시험', '강의', '독서'],
-  work: ['meeting', 'project', 'deadline', 'team', 'manager', 'presentation', 'report', 'budget', 'salary', 'office', 'client', '회의', '프로젝트', '업무', '마감', '보고'],
-  personal: ['family', 'friend', 'birthday', 'hobby', 'music', 'movie', 'game', 'pet', 'dog', 'cat', 'wedding', '가족', '친구', '생일', '취미', '음악'],
+  tech: [
+    'code', 'coding', 'programming', 'program', 'python', 'javascript', 'typescript', 'java', 'ruby',
+    'rust', 'golang', 'api', 'rest', 'graphql', 'database', 'sql', 'mongodb', 'postgres', 'mysql',
+    'redis', 'bug', 'deploy', 'deployment', 'server', 'backend', 'frontend', 'git', 'github',
+    'algorithm', 'framework', 'compile', 'debug', 'docker', 'kubernetes', 'linux', 'aws', 'cloud',
+    'devops', 'terraform', 'npm', 'pip',
+    '코드', '코딩', '서버', '배포', '디버그', '디버깅', '프로그래밍', '개발',
+  ],
+  health: [
+    'exercise', 'workout', 'diet', 'sleep', 'health', 'doctor', 'medicine', 'medication',
+    'yoga', 'meditation', 'gym', 'weight', 'running', 'marathon', 'jogging', 'cardio', 'strength',
+    'nutrition', 'protein', 'calorie', 'fitness', 'hospital', 'clinic', 'therapist', 'therapy',
+    'anxiety', 'depression', 'injury', 'surgery', 'pain', 'headache', 'cancer', 'diabetes',
+    'cholesterol', 'allergy', 'cold', 'flu', 'vitamin', 'supplement', 'dentist', 'vision',
+    '운동', '건강', '식단', '수면', '병원', '약', '의사', '치과', '요가', '명상', '통증',
+  ],
+  travel: [
+    'travel', 'flight', 'airline', 'hotel', 'airbnb', 'restaurant', 'country', 'trip', 'vacation',
+    'holiday', 'airport', 'tourist', 'tourism', 'beach', 'mountain', 'cruise', 'itinerary',
+    'passport', 'visa', 'luggage', 'destination', 'sightseeing', 'tour', 'booking', 'reservation',
+    'departure', 'arrival', 'ticket', 'boarding', 'customs', 'lodging', 'hostel', 'resort',
+    '여행', '비행', '호텔', '관광', '여권', '숙소', '여정', '공항',
+  ],
+  learning: [
+    'study', 'learn', 'learning', 'course', 'book', 'reading', 'language', 'practice', 'exam',
+    'university', 'college', 'school', 'lecture', 'tutorial', 'textbook', 'research', 'paper',
+    'thesis', 'degree', 'professor', 'teacher', 'student', 'homework', 'assignment', 'quiz',
+    'class', 'semester', 'major', 'minor', 'grade', 'gpa', 'scholarship', 'bootcamp',
+    'certification', 'certificate', 'coursera', 'udemy',
+    '공부', '학습', '시험', '강의', '독서', '학교', '대학교', '과제', '논문', '자격증',
+  ],
+  work: [
+    'meeting', 'project', 'deadline', 'team', 'manager', 'presentation', 'report', 'budget',
+    'salary', 'office', 'client', 'colleague', 'coworker', 'boss', 'supervisor', 'employee',
+    'employer', 'job', 'interview', 'resume', 'promotion', 'bonus', 'raise', 'layoff', 'hire',
+    'hiring', 'onboarding', 'quarterly', 'kpi', 'okr', 'stakeholder', 'conference', 'workshop',
+    'standup', 'sprint', 'retrospective',
+    '회의', '프로젝트', '업무', '마감', '보고', '상사', '팀장', '동료', '월급', '연봉',
+    '이직', '승진', '면접', '출근', '재택',
+  ],
+  personal: [
+    'family', 'friend', 'birthday', 'anniversary', 'hobby', 'music', 'playlist', 'instrument',
+    'guitar', 'piano', 'singing', 'pet', 'dog', 'cat', 'rabbit', 'bird', 'fish', 'aquarium',
+    'parent', 'mother', 'father', 'mom', 'dad', 'sibling', 'brother', 'sister', 'cousin',
+    'grandparent', 'children', 'kid', 'toddler', 'baby', 'pregnancy',
+    '가족', '친구', '생일', '취미', '음악', '연주', '강아지', '고양이', '반려동물', '부모',
+    '아이', '자녀',
+  ],
+  finance: [
+    'money', 'bank', 'banking', 'account', 'checking', 'savings', 'loan', 'mortgage', 'rent',
+    'lease', 'invest', 'investment', 'stock', 'bond', 'crypto', 'bitcoin', 'ethereum', 'portfolio',
+    '401k', 'ira', 'retirement', 'insurance', 'tax', 'irs', 'accountant', 'cpa', 'debt',
+    'credit', 'debit', 'cash', 'budget', 'expense', 'income', 'paycheck', 'interest rate',
+    'refinance', 'dividend', 'wallet',
+    '돈', '은행', '대출', '월세', '전세', '투자', '주식', '보험', '세금', '카드', '연금',
+  ],
+  food: [
+    'food', 'meal', 'breakfast', 'lunch', 'dinner', 'snack', 'cook', 'cooking', 'recipe',
+    'ingredient', 'chef', 'kitchen', 'grocery', 'supermarket', 'bakery', 'cafe', 'coffee',
+    'tea', 'espresso', 'latte', 'pizza', 'pasta', 'noodle', 'rice', 'bread', 'sandwich',
+    'burger', 'salad', 'soup', 'fruit', 'vegetable', 'meat', 'chicken', 'beef', 'pork',
+    'seafood', 'sushi', 'ramen', 'wine', 'beer', 'cocktail', 'dessert', 'cake', 'chocolate',
+    'vegan', 'vegetarian',
+    '음식', '요리', '식사', '아침', '점심', '저녁', '커피', '차', '레시피', '재료', '식당',
+    '배달', '한식', '일식', '중식',
+  ],
+  shopping: [
+    'shop', 'shopping', 'store', 'mall', 'market', 'buy', 'bought', 'purchase', 'order',
+    'amazon', 'ebay', 'delivery', 'shipping', 'return', 'refund', 'discount', 'sale', 'coupon',
+    'promo', 'deal', 'price', 'cart', 'checkout', 'review', 'rating', 'brand', 'product',
+    'warranty', 'receipt', 'black friday', 'clothing', 'apparel', 'shoes', 'sneaker', 'jacket',
+    'gadget', 'appliance', 'accessory',
+    '쇼핑', '주문', '배송', '할인', '쿠폰', '리뷰', '가격', '반품', '환불', '장바구니',
+  ],
+  home: [
+    'home', 'house', 'apartment', 'studio', 'room', 'bedroom', 'bathroom', 'living room',
+    'garage', 'garden', 'yard', 'lawn', 'backyard', 'furniture', 'couch', 'sofa', 'bed',
+    'mattress', 'chair', 'table', 'desk', 'lamp', 'curtain', 'rug', 'cleaning', 'laundry',
+    'vacuum', 'dishwasher', 'washer', 'dryer', 'repair', 'renovation', 'remodel', 'plumber',
+    'electrician', 'landlord', 'tenant', 'utility', 'heating', 'cooling', 'hvac', 'wifi',
+    'internet', 'router',
+    '집', '아파트', '원룸', '가구', '청소', '빨래', '세탁', '수리', '리모델링', '관리비',
+  ],
+  entertainment: [
+    'movie', 'film', 'cinema', 'theater', 'netflix', 'disney', 'hbo', 'hulu', 'spotify',
+    'apple music', 'youtube', 'tiktok', 'instagram', 'twitter', 'facebook', 'reddit',
+    'gaming', 'console', 'playstation', 'xbox', 'nintendo', 'switch', 'steam', 'pokemon',
+    'minecraft', 'roblox', 'fortnite', 'puzzle', 'show', 'series', 'episode', 'season',
+    'concert', 'festival', 'podcast', 'audiobook', 'novel', 'comic', 'manga', 'anime',
+    '영화', '드라마', '게임', '방송', '유튜브', '콘서트', '공연', '웹툰', '만화', '소설',
+  ],
+  relationships: [
+    'partner', 'girlfriend', 'boyfriend', 'husband', 'wife', 'spouse', 'fiance', 'fiancee',
+    'crush', 'ex-boyfriend', 'ex-girlfriend', 'tinder', 'bumble', 'hinge', 'couple',
+    'romantic', 'breakup', 'reconcile', 'argument', 'reconciliation', 'love', 'affection',
+    'counseling', 'couples therapy', 'valentine', 'engagement', 'wedding', 'marriage',
+    'honeymoon', 'dating', 'date',
+    '연애', '남친', '여친', '남편', '아내', '약혼', '결혼', '이별', '헤어짐', '소개팅',
+  ],
 };
 
 // ── 타입 ────────────────────────────────────────
@@ -114,9 +212,13 @@ export function chunkSync(text: string): Chunk[] {
 
     const shouldSplit =
       currentSentences.length >= MAX_SENTENCES_PER_CHUNK ||
-      // 도메인 전환 감지 (다음 문장의 도메인이 다르면)
+      // 2026-04-24 · 도메인 전환 split 조건 강화. 이전: 2+ 문장 + 도메인 다름 →
+      //   확장 dict 에선 inferDomain 이 더 민감해서 over-split 발생 (10k 에서
+      //   11407 → 14536 nodes 관측). 최소 길이 MIN_CHUNK_CHARS 도달 & 3+ 문장
+      //   일 때만 split → chunk 수 안정화.
       (i + 1 < sentences.length &&
-        currentSentences.length >= 2 &&
+        currentSentences.length >= 3 &&
+        currentSentences.join(' ').length >= MIN_CHUNK_CHARS &&
         inferDomain(currentSentences.join(' ')) !== inferDomain(sentences[i + 1]));
 
     if (shouldSplit || i === sentences.length - 1) {
