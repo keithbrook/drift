@@ -124,25 +124,93 @@
 - District / street 계층 구조 — off default 이지만 코드는 빌드됨. maintenance cost.
 - Rerank 축 (coherence · city · ancestry · recency · scene) — 개별 기여도 미측정.
 
-### MOIM v0.1.7 계약 (sceneMembers[])
+### MOIM v0.1.8-α 계약 (sceneMembers[]) — 2026-04-24 DOMO lite α 확정
 
-`MOIM-TO-DOSI-HANDOFF.md` §13:
+초안의 per-scene aggregate 방향 + v0.1.7 §13 의 per-shard 메타 를 병합한
+option a 로 **MOIM review 권고 · DOMO lite 통합 세션에서 확정**. 상세 계약은
+`mcp-server/MOIM-TO-DOSI-HANDOFF.md` §14 가 source of truth. §13 (flat) 은
+v0.1.7 의 역사 기록으로 유지.
+
 ```typescript
-interface ResolvedContext {
-  // ... 기존 필드 ...
-  sceneMembers?: SceneMember[];  // 선택적
+// v0.1.8-α · option a · per-scene aggregate with nested per-shard members
+interface SceneMember {
+  sceneId: string;
+  sceneLabel: string;                   // 자연어 · R-I9/10 1차 방어선
+  members: Array<{
+    id: string;
+    label: string;
+    spatialLabel?: string;
+    score: number;                       // 0~1 · scene-local rerank
+    alreadyCited: boolean;
+    role?: 'core' | 'halo';              // DOMO lite α 는 halo 기본 off → 실제로는 'core' 또는 생략
+  }>;
 }
 
-interface SceneMember {
-  streetLabel: string;
-  coreShardIds: string[];
-  haloShardIds: string[];
-  // ...
+interface ResolvedContext {
+  // ... 기존 필드 ...
+  sceneMembers?: SceneMember[];         // 선택적
 }
 ```
 
-Path β 에서 이 필드 추가는 trivial (engine 내부 materializeScenes 결과 노출).
-단 β scope 에서 halo 를 drop 하면 haloShardIds 는 항상 빈 배열이거나 필드 생략.
+Path β 에서의 구현 부담: engine 의 `materializeScenes` 가 이미 per-scene
+구조를 만들고 있어서 v0.1.7 의 flatten 단계를 **생략**하면 끝 (line count
+감소). halo 가 default off 이므로 `members[].role` 은 'core' 만 발행되거나
+필드 자체 생략. 길이 상한은 §14.4 (응답당 5 scene · scene 당 20 member).
+
+이 shape 변경은 MOIM-side 코드에도 **breaking change** — `moim/src/types.ts`
+의 `SceneMember` 재정의, `gap-detector.ts` 의 2 중 루프 재작성, S25~S27
+assertion 재작성이 수반됨. DOMO lite α 통합 세션의 PR#3 (DOSI sceneMembers
+구현) 과 동시에 MOIM-side landing. §14.5 migration matrix 참조.
+
+### DOMO lite 통합 · MOIM 저장소 포팅 대상 (2026-04-24 확정 · IDENTITY 기반 재정렬)
+
+(A) 해석 확정 — DOMO lite α 는 MOIM 저장소 단일 패키지로 배포. 이 저장소
+(mcp-server) 는 Path α (Layer B/C 진단 · bench · 실험) playground 로 유지.
+프로덕션 배포 대상 아님. architectural identity 는
+`agent-os/DOMO-LITE-IDENTITY.md` 가 source of truth. 아래 Keep 목록을
+`moim/src/dosi/` 하위로 포팅한다.
+
+| 기능 | 원본 (이 저장소) | MOIM 포팅 대상 | 비고 |
+|---|---|---|---|
+| DOSI 내부 타입 | `src/types.ts` (부분) | `moim/src/dosi/types.ts` | SpatialAddress = `{domain}` 만 · district 제거 |
+| JsonStore persist | `src/storage.ts` | `moim/src/dosi/storage.ts` | district field 제거 |
+| Chunker (inferDomain only) | `src/chunker.ts` | `moim/src/dosi/chunker.ts` | **`chunkSync` 제거** (1 turn = 1 shard) · inferDomain 만 |
+| Keyword domain inference | `src/domain-inferer.ts` | `moim/src/dosi/domain-inferer.ts` | keyword 경로만 · LLM 호출 제거 |
+| Address system | `src/address.ts` | `moim/src/dosi/address.ts` | domain 기준 decay 만 · district 로직 제거 |
+| Street community | `src/street.ts` | `moim/src/dosi/street.ts` | **LPA → connected-components + Jaccard 단순화** · API (`discoverStreets` / `streetDecay` / `buildAdjSet`) 유지 |
+| Query rewriter heuristic | `src/query-rewriter.ts` | `moim/src/dosi/query-rewriter.ts` | heuristic 만 · LLM 모드 제거 |
+| Prompt layout V3 | `src/prompt-renderer.ts` | `moim/src/dosi/prompt-layout.ts` | scene-grouped layout · street addressDigest 유지 |
+| Engine (축소판) | `src/engine.ts` | `moim/src/dosi/engine.ts` | BM25 index 내장 · Scene = `domain ∩ street` · Dual retrieval path · rerank (scene · recency) |
+
+포팅 **제외** (IDENTITY §8):
+
+- **District mode** (`DOSI_DISTRICT_MODE` · similarity · urban_plan) · **시·구 계층**
+- Layer B edge extension (`buildCrossShardEdges` · `DOSI_CROSS_EDGE_*`)
+- Layer C spatial propagation (`DOSI_SCENE_PROPAGATION`)
+- handoffMode anchor / beta / gamma / street (**'all' 만**)
+- Rerank 축: coherence · city · ancestry · scene · recency 중 **scene · recency 만**
+- LLM 기반 domain inference · LLM 기반 rewriter
+- `@xenova/transformers` embedding · `placement.ts`
+- `domain-registry.ts` (LLM admission threshold)
+
+**핵심 재설계 (PR#2c)**:
+
+- **Scene 추출**: `domain filter ∩ street community` 교집합 (IDENTITY §4)
+- **Dual retrieval path**: Path A 기본 (BM25 × recencyDecay) · Path B 자체 (BM25 × addressDecay × streetDecay × recencyDecay × anchorBoost) · Merge (union · dedup · address-aware rerank) (IDENTITY §5)
+- **Anchor boost**: `role === 'anchor'` 또는 ancestry anchor 포함 → × 1.2 (IDENTITY §6)
+
+PR 순서 (MOIM 저장소):
+
+- **PR#2a** — types + storage + chunker (inferDomain) + domain-inferer (keyword) + address + street (단순화) **= 6 파일**
+- **PR#2b** — query-rewriter (heuristic) + prompt-layout (V3) **= 2 파일**
+- **PR#2c** — engine 축소판 (BM25 내장 · Scene = domain ∩ street · Dual retrieval path · rerank scene/recency)
+- **PR#3** — `InProcessDosiClient` 구현 · `MockDosiClient` test-only 이관
+- **PR#4** — SceneMember aggregate migration (HANDOFF §14.5 matrix)
+- **PR#5** — S22~S34 를 InProcessDosiClient 로 재실행
+- **PR#6** — LongMemEval --sample smoke (MOIM 단독)
+- **PR#7** — Production guardrails
+
+각 PR 마지막에 MOIM 저장소 `npm run test:all` full green + TypeScript 0 error 확인.
 
 ---
 

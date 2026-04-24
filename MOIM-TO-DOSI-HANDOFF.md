@@ -471,3 +471,252 @@ L3 Anchor         (무기한 pinned) — 미구현 (v0.1.7+)
 - `test/scenarios.test.ts` S14 (expand · 11 assertion) · S21 (재작성 · 13 assertion · `s21_rewriterSingleCallMerge`) — 단일 호출 확인, altQueries 병합본, L0 snapshot, `mergeResolutions` 순수 유틸 단위 검증.
 - `GAP-REPORT.md` §4.3 — 배경 / 구조 / 2-call 해체 근거 / 트레이드오프 / v0.1.6 write-path 계획.
 - 33 smoke + 79/82 scenarios (3 known-regression · renderer↔strip 경계 · §7.6) + 132 Phase D = **247 assertion**.
+
+---
+
+## 13. v0.1.7 supplement · `sceneMembers[]` 별도 경로 · Pattern A 조건부 follow-up (2026-04-24)
+
+> MOIM v0.1.7 에서 Active reasoning **Pattern A (scene-gap detection)** 를 도입함. `ACTIVE-REASONING-DESIGN.md §1` 이 설계 근거. MOIM-side 변경이 대부분이고 DOSI 계약에는 **한 개의 추가 (optional) 필드**만 생긴다. §12 는 그대로 유효하고, §13 은 그 위에 얹힌다.
+>
+> 근거 · 검증: `moim/src/gap-detector.ts` · `moim/src/types.ts` · `moim/src/dosi-client.ts` · `moim/src/moim.ts` · `moim/test/scenarios.test.ts` S25~S27 · `moim/GAP-REPORT.md` §4.5.
+
+### 13.1 신규 필드 — `ResolvedContext.sceneMembers?: SceneMember[]` (**선택적**)
+
+```typescript
+interface SceneMember {
+  id: string;                // DOSI opaque shard id (사용자 노출 X)
+  sceneId: string;           // 이 member 가 속한 scene citation 의 id
+  label: string;             // 자연어 (R-I9/10 1차 방어선 적용 — §3.3)
+  spatialLabel?: string;
+  score: number;             // 이번 query 에 대한 scene-local 재랭킹 점수 (0~1)
+  alreadyCited: boolean;     // 이 id 가 이번 응답의 citations[] 에도 같은 id 로 들어가 있는가
+}
+
+interface ResolvedContext {
+  citations: Citation[];     // 그대로 (canonical)
+  supersededIds?: string[];  // 그대로
+  sceneMembers?: SceneMember[];  // ← 신규 · 선택적
+  // ... v0.9 compat
+}
+```
+
+**언제 내려주는가** (권장):
+- 응답의 `citations[]` 에 **scene citation 이 포함된 경우** 만. 그 scene 의 member shard 들에 대해, **이번 query 와의 scene-local jaccard score** 를 얕게 계산해 SceneMember 로 내린다.
+- scene citation 이 0 개면 `sceneMembers` 를 빼는 편이 좋다 (MOIM 은 undefined/empty 둘 다 동일 처리).
+- 같은 id 가 중복으로 들어오지 않도록 (같은 shard 가 여러 scene 의 member 여도 1 번만 추천).
+
+**왜 citations 에 인라인하지 않는가** — §3.6 (`includeSceneShards=false` 정책) 을 유지하기 위함. MOIM 의 assembler 는 scene citation 의 member 를 dedup 으로 소비하며, DOSI 가 또 같은 member 를 inline 하면 중복 · 토큰 낭비였다. `sceneMembers[]` 는 **citations 와 분리된 얕은 경로** 로, content 를 포함하지 않고 label/score 만 내려줘 assembler 가 절대 건드리지 않는다. MOIM 의 gap-detector 전용.
+
+**content 를 왜 빼는가** — Pattern A 는 "label+score 만 보고 gap 판정" 후 targeted follow-up 으로 content 를 가져온다 (§13.2). 즉 **이 필드로 내리는 건 "이런 shard 가 있다"는 메타 뿐**. 실제 shard content 는 필요 시 follow-up 응답에서 받으면 충분.
+
+**DOSI 가 미지원일 때** — undefined 로 내려도 되며, MOIM 은 Pattern A 경로를 자동 skip (opt-in 조합 외에는 동작 동일). DOSI Phase III 에서 이 필드 구현은 **선택적 · 일정 영향 낮음**.
+
+### 13.2 Pattern A 조건부 follow-up — **turn 당 최대 2 RPC**
+
+MOIM 이 `sceneGapDetection=true` opt-in 이고 `sceneMembers` 가 내려왔을 때, 1 차 응답으로 답변 draft 를 생성한 뒤 **놓친 member 가 있으면** 같은 turn 안에서 2 번째 `resolveContext` 를 호출한다.
+
+```
+[primary]  query      = userMessage
+           altQueries = (rewriter 경로 그대로)
+           pinnedIds  = 세션 누적 pinnedIds
+           options    = { includeSceneShards: false, retrievedThreshold, hintThreshold, ... }
+
+[gap follow-up]  query     = userMessage        ← 원본 동일
+                 pinnedIds = [gap candidate shard ids]   ← Pattern A 가 선정
+                 topK      = pinnedIds.length
+                 options   = { includeSceneShards: false, budgetMs = remaining }
+```
+
+- **조건부** — gap detector 가 `hasGap=true` 를 내면만. 대부분의 turn 에선 발생 안 함 (평균 RPC 1.0~1.2 가정).
+- follow-up 의 `pinnedIds` 는 MOIM 이 알아낸 gap candidate (≤ 3 개 · `maxCandidates` 로 cap).
+- DOSI 측에서 이 pinnedIds 는 **기존 `pinnedIds` 계약 그대로**: user-pinned role + score=1.0 으로 citations 에 강제 포함. 별도 새로운 semantic 추가 없음.
+- **DOSI 관점에선 §12.1 의 "1 RPC" 에서 Pattern A 가 활성일 때만 "최대 2 RPC"** 로 상향. rate limit / concurrency 를 본다면 Pattern A opt-in 사용자에 한해 이 점만 유의.
+
+### 13.3 pinnedIds 재사용 · 세션 오염 금지
+
+follow-up 의 `pinnedIds` 는 **turn-local** 임. MOIM 의 L1 세션 `pinnedIds` (§2.2 의 pinnedIds 누적) 에 **append 하지 않음**. DOSI 측은 따로 신경 쓸 게 없지만, pinnedIds 의 "사용자가 명시적으로 지정" 의미가 이 follow-up 호출에선 **MOIM-driven system pin** 으로 약간 바뀐다.
+
+- 사용자 경험적으로는 동일 — Pattern A 로 회수된 citation 도 role=user-pinned 로 footnote 에 내려간다 (`(사용자 지정)` 태그). 만약 DOSI 가 `reason` 에 "사용자가 지정" 을 넣고 있다면 follow-up 시에는 생략 또는 "요약 맥락 보강" 같은 자연어로 바꿔도 된다 (R-I9/10 1차 방어선 유지 범위).
+- 이 구분이 혼란을 주면 v0.1.8 에서 `options.autoPinReason?: string` 같은 힌트를 MOIM 이 내려 보낼 수 있도록 합의. MVP 에선 불필요.
+
+### 13.4 `supersededIds` — follow-up 과의 일관성
+
+§12.3 의 "단일 호출 내부 일관성" 은 그대로. follow-up 호출도 독립된 1 회 응답이므로, 같은 규칙만 적용. follow-up 의 `supersededIds` 가 primary 에서 active 로 내린 id 를 가리키면 MOIM 은 L1 에서 evict 한다 — 그건 cross-turn 과 같은 정상 경로.
+
+### 13.5 `sceneMembers[]` 의 label / spatialLabel 유출 가드
+
+§3.3 의 R-I9/10 **1 차 방어선** 을 `sceneMembers[]` 에도 동일하게 적용:
+
+- `label` / `spatialLabel` 에 내부 opaque id, district code, scene internal hash 가 노출되지 않도록.
+- `sceneId` 필드는 MOIM 이 gap 집계 (affectedSceneIds) 에만 쓰고 사용자 output 에는 안 흘린다.
+- `id` (shard id) 역시 MOIM 이 pinnedIds 로 재사용할 뿐 사용자 output 으로 안 간다.
+- `cite_memory` 응답의 leak 가드와 동일 기조.
+
+### 13.6 DOSI → MOIM 돌려줄 질문 (이번 supplement 추가분)
+
+1. **`sceneMembers` 에 대한 scene-local 재랭킹 score 계산** — DOSI 쪽에서 query → member 의 얕은 score 를 내기 위해 어떤 signal 을 사용할 것인지 (scene convergence bonus / BM25 seed / embedding cache). 이걸 MOIM 의 `jaccardThreshold` 와 맞춰 보정할 수 있도록 초기 분포만 공유 요청.
+2. **한 응답에 `sceneMembers` 총 개수 상한** — scene 이 크면 member 가 수십 개일 수 있음. MOIM 은 전부 순회하지만 payload 크기 고려하면 상한 (e.g. 20?) 이 타당. DOSI 측 실용 상한 공유 요청 (필요하면 MOIM 도 client-side cap 추가).
+3. **`alreadyCited` 산출 방식** — DOSI 가 citations[] 와 교차해서 표기하는 게 맞는지, 아니면 MOIM 이 후처리로 계산해야 하는지. MOIM 의 Mock 은 DOSI 쪽 계산을 전제로 만들었지만, 실 DOSI 가 어렵다면 MOIM 쪽 fallback 으로 옮길 수 있음.
+4. **includeSceneShards 와의 관계** — `includeSceneShards=true` 와 `sceneMembers` 를 동시에 내려도 되는가? MOIM 은 `includeSceneShards=false` 만 사용 중이라 실무적으로 충돌 없음. DOSI 가 둘 다 있을 때의 동작을 명시해줄 것 (대안: `sceneMembers` 는 `includeSceneShards=false` 때만 유효하다고 계약).
+
+### 13.7 DOSI 가 **하지 않아도** 되는 것 (명확화)
+
+- Pattern A 의 **gap 판정 자체** 는 MOIM 책임. DOSI 는 `sceneMembers[]` 를 내려주기만 하면 됨.
+- follow-up 호출의 `pinnedIds` 는 MOIM 이 계산. DOSI 는 기존 pinnedIds 계약 그대로 처리만.
+- draft LLM / final LLM 구분은 MOIM 내부 흐름 — DOSI 관여 영역 아님.
+
+### 13.8 MOIM 쪽 구현 상태 (DOSI 가 확인할 필요 없음 · 참고)
+
+- `src/gap-detector.ts` (신설) — `detectSceneGap` 순수 함수. query/draftCitedKeys/selectedCitations/sceneMembers 입력 → `GapReport` 출력.
+- `src/types.ts` — `SceneMember` 인터페이스 + `ResolvedContext.sceneMembers?`.
+- `src/dosi-client.ts` — `MockDosiClient.resolveContext` 가 citations 에 승격된 scene 의 memberShardIds 를 훑어 `sceneMembers` 생성 (label + score + alreadyCited 포함).
+- `src/turn-prime.ts` — `sceneMembers` / `gap` 필드 + snapshot (`sceneMemberCount` · `gap`).
+- `src/moim.ts` — `handleTurn` 에 Pattern A 분기 (draft Haiku · gap detect · 조건부 follow-up + re-assemble · final Sonnet). Pattern D 블록은 건드리지 않음.
+- `test/scenarios.test.ts` S25 (9 assertion · 2 RPC + pinnedIds 일치 + footnote 확장) · S26 (7 · hasGap=false · 1 RPC 유지) · S27 (6 · default off regression 0).
+- `GAP-REPORT.md` §4.5 — 배경 / 구조 / 설계 결정 표 / 검증 / 트레이드오프 / 후속 확장.
+- 33 smoke + 126 scenarios (3 known-regression 유지) + 132 Phase D = **291 assertion · Pattern A +22**.
+
+---
+
+## 14. v0.1.8-α supplement · DOMO lite · `sceneMembers` per-scene aggregate 로 교체 (2026-04-24)
+
+> DOMO lite α 통합 세션 (agent-os/DOMO-LITE-INTEGRATION-SESSION-PROMPT.md) 의 Blocker 1 해결. MOIM review 권고 option a 확정. §13 의 flat per-shard shape 을 **per-scene aggregate (+ nested members)** 로 교체. §13 은 v0.1.7 의 역사 기록으로 유지하되, DOMO lite α 이후의 계약은 이 §14 가 source of truth.
+>
+> 근거 · 검증: `agent-os/DOMO-LITE-INTEGRATION-SESSION-PROMPT.md` §1 Blocker 1 · `mcp-server/docs/PATH-BETA-DOMO-LITE-PROMPT.md` (Path β scope) · `mcp-server/docs/SESSION-2026-04-24-track1.md` §3.3 (handoffMode=all · halo clip · street materialization 축소).
+
+### 14.0 통합 엔진 배치 (2026-04-24 DOMO lite 통합 결정)
+
+v0.1.8-α 의 DOMO lite 는 **MOIM 저장소 단일 패키지**로 배포된다. 이 §14 의
+계약은 MCP 경계가 아니라 **MOIM 내부 `moim/src/dosi/` 모듈 경계** 로 적용됨.
+mcp-server 저장소는 Path α (Layer B/C 진단 · bench 등) playground 로 유지되며
+프로덕션 배포 대상에서 제외된다.
+
+- `DosiClient` interface (moim/src/types.ts §2) 는 그대로 유지.
+- 기본 구현을 `InProcessDosiClient` (MOIM 내부 모듈 호출) 로 교체. MCP stdio/SSE
+  transport 코드는 작성하지 않는다 (PR#4 `src/dosi-mcp-client.ts` 는 계획에서 제거).
+- `MockDosiClient` 는 `moim/test/` 로 이관되어 test 전용.
+- 포팅 대상 Keep 목록은 `mcp-server/docs/PATH-BETA-DOMO-LITE-PROMPT.md` 의
+  "DOMO lite 통합 · MOIM 저장소 포팅 대상" 섹션에 고정. rerank 축은 scene ·
+  recency 만 (Q1 결정).
+
+§14.5 migration matrix 의 파일 목록은 전부 MOIM 저장소 내부이므로 영향 없음.
+DOSI-side (mcp-server) 변경은 이 통합 엔진 scope 에서 없다.
+
+### 14.0.2 3 엔터티 구조 (2026-04-24 재정의 v2 · IDENTITY §1)
+
+DOMO lite α 는 3 개 엔터티로 맥락을 표현:
+
+- **Shard** — 원본 대화턴 DB · **node 대상 아님 · BM25 인덱스 대상 아님** ·
+  사용자 view 에서 optional 펼침 (서비스 선택).
+- **Artifact** — LLM 생성/대화턴에서 추출된 의미있는 결과 · **node 의 source**.
+  자동 생성 규칙은 IDENTITY §1.1 (length-threshold · code-block · plan/decision
+  pattern · explicit-llm-artifact).
+- **GraphNode** — Artifact 와 1:1 · BM25/scene/street/address 의 인덱스 단위.
+
+이 §14 의 `SceneMember.members[].id` 는 **artifact node id**. MOIM 은 필요 시
+`sourceArtifactId` → artifact → `sourceShardId` 경로로 원본 대화턴까지 3-hop
+접근 (서비스 레이어에서 펼침 여부 결정).
+
+일반 Q&A 대화턴은 shard DB 에만 존재 · 맥락 검색 대상 아님. Artifact 자동
+생성 로직은 DOMO lite α 의 ingest pipeline (`moim/src/dosi/` 내부) 에서
+구현 · MOIM 본체는 관여 안 함.
+
+### 14.0.1 DOMO lite α Identity 참조
+
+DOMO lite α 의 architectural identity 는 `agent-os/DOMO-LITE-IDENTITY.md` 가
+source of truth. 이 §14 의 SceneMember 계약은 그 identity 와 일관되며 특히:
+
+- **shard = 대화턴 원본** (1 turn = 1 shard · chunking 없음) — `members[].id`
+  는 원본 대화턴 id (DOSI opaque).
+- **scene = `domain filter ∩ street community` 교집합** — `sceneLabel` 은
+  `"{domain 이름} / {street 대표 label}"` 생성.
+- **street community** 는 connected-components + Jaccard 단순화 (LPA 대신) —
+  DOMO-LITE-IDENTITY §3 참조.
+- **district / 시·구** 는 α scope 제외 · v0.1.8+ 재고려.
+- **Dual retrieval path (Path A 기본 · Path B 자체 address-aware)** — 단일
+  BM25 index · 2 scoring 함수 · Merge (address-aware rerank) — DOMO-LITE-
+  IDENTITY §5 참조.
+
+### 14.1 신규 shape — `ResolvedContext.sceneMembers?: SceneMember[]`
+
+```typescript
+// DOMO lite α · v0.1.8-α · option a (per-scene aggregate)
+export interface SceneMember {           // "한 scene 의 member 묶음" (aggregate)
+  sceneId: string;                       // scene citation 의 id. MOIM 은 사용자 output 으로 흘리지 않음.
+  sceneLabel: string;                    // 자연어. R-I9/10 1차 방어선 적용 (§3.3).
+  members: Array<{
+    id: string;                          // DOSI opaque shard id (사용자 노출 X).
+    label: string;                       // 자연어 footnote-친화 · R-I9/10 적용.
+    spatialLabel?: string;               // 자연어 only.
+    score: number;                       // 0~1. 이번 query 에 대한 scene-local 재랭킹 점수.
+    alreadyCited: boolean;               // 이 member.id 가 이번 응답 citations[] 에 같은 id 로 들어갔는가.
+    role?: 'core' | 'halo';              // DOMO lite α 는 halo 기본 off — 실제로는 'core' 만. 필드 자체 생략 가능.
+  }>;
+}
+
+export interface ResolvedContext {
+  citations: Citation[];                 // 그대로 (canonical)
+  supersededIds?: string[];              // 그대로
+  sceneMembers?: SceneMember[];          // ← §13 의 flat 에서 aggregate 로 교체
+  spatialHints?: SpatialHint[];          // 그대로
+  // ... v0.9 compat
+}
+```
+
+§13.1 의 flat shape (`{id, sceneId, label, spatialLabel?, score, alreadyCited}[]`) 은 이 §14 로 **superseded**. DOSI v0.1.8-α 이후 구현체는 이 aggregate shape 만 발행.
+
+### 14.2 왜 aggregate 로 바꾸는가 · Path β 와의 정합성
+
+- PATH-BETA 초안이 per-scene aggregate (streetLabel · coreShardIds · haloShardIds) 를 기본으로 두고 있었고, DOMO lite 는 street · district 계층을 드롭하고 scene 만 유지하므로 **scene 이 유일한 aggregate 단위** 가 됨.
+- DOSI 내부 `materializeScenes` 결과가 이미 per-scene 구조. v0.1.7 에서는 MOIM 편의상 flatten 해서 §13 shape 으로 내렸지만, DOMO lite α 는 DOMO full 로의 upgrade path (scene-level 메타 확장 · sceneScore · memberCount · crossSceneEdges) 를 확보해야 하므로 aggregate 가 자연.
+- MOIM gap-detector 관점: v0.1.7 은 flat list 순회였으나 aggregate 로 바뀌면 "scene 단위 순회 → 각 scene 안에서 non-cited member 선별" 이중 루프로 재작성. 성능 차이는 무시 수준 (scene 수 ≤ 10, 각 scene 내 member ≤ 20 가정).
+
+### 14.3 R-I9/10 1차 방어선 — 추가 지점
+
+§13.5 의 label/spatialLabel 가드는 동일 유지 · 아래가 추가:
+
+- `sceneLabel` — scene 자연어 제목. 내부 id, scene hash, district code 노출 금지. 필요 시 DOSI 쪽에서 "citeLabel → sceneLabel" 로 정규화 후 발행.
+- `members[].role` — `'core' | 'halo'` 만 허용. 내부 enum 값 (예: 'core-street', 'core-session') 노출 금지. DOMO lite α 에선 모두 'core' 거나 생략.
+- `sceneId` — MOIM 이 집계 key 로만 사용. 사용자 output 으로 흘리지 않는다는 약속은 §13.5 그대로.
+
+### 14.4 한 응답 내 `sceneMembers` 상한 · 초기 기본값
+
+- 한 응답의 `sceneMembers` 배열 길이 상한: **5** (scene 단위). LongMemEval 관측상 한 턴의 citations 에 scene 이 5 개 이상 뽑히는 경우는 거의 없음 — DOSI 쪽 실용 상한 확인 후 §14.7 에서 조정 가능.
+- 각 scene 의 `members` 배열 길이 상한: **20**. halo drop + core 만 기준. DOMO lite α 는 materialization 에서 이 상한을 hard cap.
+- MOIM 쪽 client-side cap: `Moim.resolveContext` 이후 즉시 `sceneMembers = sceneMembers.slice(0, 5)` · `members = members.slice(0, 20)` 로 방어. DOSI 가 상한을 어겨도 payload 폭주는 막음.
+
+### 14.5 MOIM-side migration 작업 목록 (PR#3 · PR#4 시점)
+
+DOSI-lite 의 `sceneMembers` 신규 shape 발행 (PR#3) 에 맞춰, MOIM 쪽 코드도 다음을 함께 변경:
+
+| 파일 | 변경 |
+|---|---|
+| `moim/src/types.ts` | `SceneMember` 재정의 (aggregate) · 기존 flat interface 주석으로 `// v0.1.7 legacy · §13` 보존 주석만 |
+| `moim/src/dosi-client.ts` | `MockDosiClient.resolveContext` 응답 구성을 aggregate 로 재작성 |
+| `moim/src/gap-detector.ts` | `detectSceneGap` 내부 루프를 scene 단위 → member 단위 2 중 루프로 재작성. 입력 `sceneMembers` 는 aggregate 로 변경 |
+| `moim/src/turn-prime.ts` | `sceneMembers` snapshot 카운팅을 `sum(members.length)` 로 |
+| `moim/test/scenarios.test.ts` | S25 / S26 / S27 assertion 을 aggregate shape 으로 재작성. 행 수 ≈ 유지 · 의미 동일 |
+| `moim/GAP-REPORT.md` §4.5 | "DOMO lite α migration" 서브섹션 추가 — 결정 근거 + before/after diff |
+
+이 변경은 **PR#3 merge 와 동시에** MOIM 쪽에 landing (두 저장소 merge 순서를 DOMO lite α 통합 세션에서 조율). 그 전에 먼저 MOIM 에 선반영되면 mock 테스트가 빨개지고, DOSI 가 먼저 나가면 real client 가 shape mismatch 로 실패. §13 의 flat 은 임시로라도 DOSI-lite 가 동시에 발행할 필요 없음 (PR#4 이전엔 mock 만 동작하므로 MOIM 이 자기 mock 을 같이 바꾸면 끝).
+
+### 14.6 `alreadyCited` · scene-local score 산출 (§13.6 Q 응답)
+
+§13.6 에서 MOIM 이 DOSI 에게 돌려준 3 개 질문의 v0.1.8-α 답:
+
+1. **`alreadyCited` 산출 방식** — **DOSI 가 계산** 확정. `materializeScenes` 가 돌 때 이번 응답의 citations[] id 집합을 교차하여 표기. MOIM 은 이 값 신뢰. Mock 은 이미 DOSI 계산을 전제로 만들어져 있어 호환.
+2. **scene-local 재랭킹 score signal** — PATH-BETA Keep 표의 "scene 그룹핑 prompt layout V3" 에서 쓰는 same signal 재사용. 구체적으로는 "scene convergence bonus + BM25 seed" 의 normalized product (0~1). DOSI-lite PR#3 구현 후 초기 분포를 MOIM 세션에 공유 → MOIM 이 `jaccardThreshold` 보정.
+3. **`includeSceneShards` 와의 관계** — `sceneMembers` 는 `includeSceneShards=false` 에서만 발행 권장. `includeSceneShards=true` (MOIM 미사용 경로) 에서는 scene citation 이 member shard 를 inline 으로 다 포함하므로 `sceneMembers` 는 DOSI 쪽에서 생략해도 됨. MOIM 이 `includeSceneShards=false` 만 사용 중이라 실무 영향 없음.
+
+### 14.7 DOSI → MOIM 돌려줄 질문 (v0.1.8-α 추가분)
+
+1. **`sceneMembers` 길이 상한 (§14.4)** — scene 당 20, 응답 당 5 는 DOMO lite α 의 초기값. LongMemEval --sample 실측에서 p95 가 이 상한에 자주 닿으면 하향 (cost) 또는 상향 (recall) 어느 쪽으로 이동할지 MOIM 의 쓰임새 기반으로 권고 요청.
+2. **`role: 'core' | 'halo'` 필드 보존 여부** — DOMO lite α 는 halo 기본 off 라 실제로 'core' 만 발행됨. 그럼 필드 자체를 v0.1.8-α 에선 빼고 DOMO full 에서 다시 부활시킬지, 아니면 optional 로 남길지 MOIM 권고.
+3. **v0.1.7 → v0.1.8-α migration window** — 두 저장소 merge 를 PR#3 과 PR#4 사이에 어떻게 코디할지. DOSI-lite 가 먼저 aggregate shape 으로 상위하고 MOIM 이 mock 수준에서 aggregate 적응 후, PR#4 에서 real client 가 붙을 때 이미 계약이 일치한 상태여야 함. 구체 일정은 DOMO lite α 통합 세션이 관리.
+
+### 14.8 MOIM 쪽 구현 상태 (PR#3 merge 시점 기준 · 참고)
+
+- (PR#3 merge 전) v0.1.7 그대로 · §13 의 flat shape 동작 중.
+- (PR#3 merge 직후) §14.5 matrix 의 7 개 변경 landing · 291 assertion 중 S25 / S26 / S27 (22 assertion) 재작성 · 나머지 green 유지.
+- (PR#4 merge 후) real DOSI-lite 로 S25~S27 재확인 · mock 경로는 test/dev 용도로 유지 (integration prompt §6 6 번 원칙).
+
