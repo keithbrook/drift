@@ -215,6 +215,91 @@ export function extractEntityKeywords(text: string): Set<string> {
   return found;
 }
 
+// ── Slot 분류 (2026-04-25 · §4.0c 변종 B) ─────────────────────────
+//
+// 각 entity keyword 가 어느 slot 에 속하는지 분류.
+// slot 5종 — place, time, activity, object, person.
+//
+// 분류 전략 (간단한 keyword set + suffix 휴리스틱):
+//   place    : 위치·장소 명사 (airport, hotel, beach, gym, hospital, ...)
+//   time     : 시간 표현 (yesterday, weekend, morning, vacation, ...)
+//   activity : 동작·동사 (running, cooking, meeting, debug, deploy, ...)
+//   object   : 사물·물건 (passport, sushi, guitar, laptop, ...)
+//   person   : 사람·역할 (doctor, mother, friend, manager, ...)
+//
+// 이는 §4.0c 의 "domain 의 지구단위계획 (slot inventory)" 비전 구현 시작점.
+// 미분류 키워드는 default 'object' (대부분의 일상 명사가 object 카테고리).
+
+export type Slot = 'place' | 'time' | 'activity' | 'object' | 'person';
+
+/** 명시적 slot 매핑 — 위 5종에 속하는 keyword 들을 명단으로 등록. */
+const SLOT_KEYWORDS: Record<Slot, Set<string>> = {
+  place: new Set([
+    'airport', 'hotel', 'airbnb', 'beach', 'mountain', 'restaurant', 'cafe',
+    'bakery', 'supermarket', 'mall', 'store', 'market', 'hospital', 'clinic',
+    'gym', 'office', 'school', 'university', 'college', 'home', 'house',
+    'apartment', 'studio', 'kitchen', 'bedroom', 'bathroom', 'garage', 'garden',
+    'yard', 'theater', 'cinema', 'cruise', 'resort', 'hostel', 'lodging',
+    'bank', 'pharmacy', 'urgent care', 'destination',
+    '집', '아파트', '학교', '대학교', '병원', '식당', '카페', '공항', '호텔',
+    '시장', '마트', '약국',
+  ]),
+  time: new Set([
+    'yesterday', 'tomorrow', 'today', 'tonight', 'morning', 'afternoon',
+    'evening', 'night', 'weekend', 'weekday', 'week', 'month', 'year',
+    'quarter', 'semester', 'season', 'spring', 'summer', 'fall', 'autumn',
+    'winter', 'birthday', 'anniversary', 'holiday', 'vacation', 'deadline',
+    'breakfast', 'lunch', 'dinner', 'snack', 'departure', 'arrival',
+    '아침', '점심', '저녁', '주말', '생일', '연휴', '마감',
+  ]),
+  activity: new Set([
+    'running', 'jogging', 'cycling', 'swimming', 'hiking', 'cooking', 'baking',
+    'shopping', 'reading', 'studying', 'meeting', 'presentation', 'workout',
+    'exercise', 'training', 'practice', 'meditation', 'yoga', 'gaming',
+    'singing', 'dancing', 'travel', 'tour', 'sightseeing', 'booking',
+    'reservation', 'interview', 'onboarding', 'hiring', 'deploy', 'deployment',
+    'debug', 'debugging', 'coding', 'programming', 'cleaning', 'laundry',
+    'repair', 'renovation', 'remodel', 'breakup', 'reconciliation',
+    'engagement', 'wedding', 'dating', 'date',
+    '운동', '요리', '공부', '회의', '쇼핑', '여행', '독서', '연주',
+    '청소', '빨래', '수리', '리모델링', '면접', '출근', '재택',
+  ]),
+  person: new Set([
+    'mother', 'father', 'mom', 'dad', 'parent', 'sibling', 'brother', 'sister',
+    'cousin', 'grandparent', 'children', 'kid', 'toddler', 'baby', 'family',
+    'friend', 'partner', 'girlfriend', 'boyfriend', 'husband', 'wife', 'spouse',
+    'fiance', 'fiancee', 'crush', 'doctor', 'therapist', 'dentist', 'manager',
+    'colleague', 'coworker', 'boss', 'supervisor', 'employee', 'employer',
+    'client', 'professor', 'teacher', 'student', 'pharmacist', 'plumber',
+    'electrician', 'landlord', 'tenant', 'tourist', 'chef', 'accountant', 'cpa',
+    '엄마', '아빠', '부모', '가족', '친구', '동료', '상사', '의사', '치과',
+    '남친', '여친', '남편', '아내',
+  ]),
+  object: new Set(),  // default fallback — 위 4종에 안 들면 object
+};
+
+/**
+ * 한 keyword 의 slot 분류. 우선순위: place > time > activity > person > object (default).
+ * 명시적 매핑이 없으면 'object'.
+ *
+ * 휴리스틱: -ing 으로 끝나면 activity 로 간주 (running, cooking 등) — explicit set 이 우선.
+ */
+export function classifyKeywordToSlot(keyword: string): Slot {
+  const k = keyword.toLowerCase();
+  if (SLOT_KEYWORDS.place.has(k)) return 'place';
+  if (SLOT_KEYWORDS.time.has(k)) return 'time';
+  if (SLOT_KEYWORDS.activity.has(k)) return 'activity';
+  if (SLOT_KEYWORDS.person.has(k)) return 'person';
+  // suffix 휴리스틱 — explicit set miss 인 경우만
+  if (k.endsWith('ing') && k.length >= 5) return 'activity';
+  if (k.endsWith('ist') || k.endsWith('er') || k.endsWith('or')) {
+    // 'doctor', 'manager' 류는 위에서 잡혔어야 하지만 fallback 으로 person 추정
+    // ('paper', 'water' 같은 false positive 위험 → 길이 4 이상 + 명시적 set miss 한정)
+    if (k.length >= 5) return 'person';
+  }
+  return 'object';
+}
+
 /** 텍스트에서 도메인 추론 — 키워드 매칭 기반. */
 export function inferDomain(text: string): string {
   const lower = text.toLowerCase();

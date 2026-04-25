@@ -29,8 +29,14 @@ export type Domain = string;
 export interface SpatialAddress {
   /** 시 — 시 범주 (Domain = 외부 분류). */
   domain: Domain;
-  /** 구 — 이 노드가 입주한 DistrictUnit id. 미배정이면 undefined. */
+  /** 구 (primary) — 이 노드가 입주한 DistrictUnit id. 미배정이면 undefined.
+   *  entity/slot 모드에서는 districtIds[0] 와 동일 (호환성 유지). */
   districtId?: string;
+  /** 구 복수 (2026-04-25 · §4.0c/d structural).
+   *  entity 모드: shard 가 언급한 모든 entity 의 district ids
+   *  slot 모드: shard 의 (domain, slot) 쌍에 해당하는 district ids
+   *  similarity 모드: 0~1 개. off 모드: 항상 비어있음. */
+  districtIds?: string[];
 }
 
 /** LPA 스트리트 소속 정보. */
@@ -60,6 +66,14 @@ export interface StreetMembership {
  *   'off'         = 구 미사용 (Phase 1 baseline, AB 기준선)
  *   'similarity'  = 저장 시점 유사도 기반 — 가장 가까운 구에 편입, threshold 없음
  *   'urban_plan'  = 지구단위계획 — admissionThreshold · characterStability 적용
+ *   'entity'      = (2026-04-25 · §4.0c 변종 A) district = entity, multi-domain tag
+ *                   각 entity (DOMAIN_KEYWORDS 항목) 마다 district 사전 등록.
+ *                   shard 가 entity 를 언급하면 해당 district 들에 multi-membership.
+ *                   domain 은 district 의 co-occurrence 로 emerge.
+ *   'slot'        = (2026-04-25 · §4.0c 변종 B) district = (domain, slot) 쌍.
+ *                   slot ∈ {place, time, activity, object, person} 5종.
+ *                   각 entity 가 slot 에 분류 → (domain, slot) 단위로 district 형성.
+ *                   top-down: domain 의 slot 인벤토리 → entity → slot.
  *
  * 수명:
  *   · create : 첫 shard 또는 모든 구가 거부 시 신규 개설.
@@ -94,6 +108,18 @@ export interface DistrictUnit {
   rejectedAttempts: number;
   /** urban_plan 모드 입주 기준값 [0..1]. 낮을수록 포용적. similarity 모드는 무시. */
   admissionThreshold: number;
+
+  // ── 2026-04-25 · §4.0c/d structural — entity / slot 모드 전용 필드 ──
+  /** 어떤 mode 로 만들어진 unit 인지. similarity / entity / slot. */
+  kind?: 'similarity' | 'urban_plan' | 'entity' | 'slot';
+  /** entity 모드 — 이 district 의 entity key (예: 'gangnam', 'mom', 'marathon').
+   *  district id 는 'dist-{counter}' 인 반면 entityKey 는 사람이 읽는 식별자. */
+  entityKey?: string;
+  /** entity 모드 — 이 entity 가 등장한 domain 들 (multi-domain co-occurrence).
+   *  cross-domain entity 검출에 사용 (예: 강남역 = travel + work + personal). */
+  domainTags?: string[];
+  /** slot 모드 — 이 district 의 slot 종류. */
+  slot?: 'place' | 'time' | 'activity' | 'object' | 'person';
 }
 
 // ── 그래프 노드 ─────────────────────────────────
