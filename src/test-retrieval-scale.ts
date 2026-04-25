@@ -366,6 +366,37 @@ async function main() {
   );
   console.log(`     RSS: ${mb(rssBeforeIng)} → ${mb(rssAfterIng)}`);
 
+  // 2026-04-25 · embedding 모드 검증 — DomainRegistry 분포 출력 (다른 모드는 빈 snapshot).
+  const domSnap = engine.getDomainRegistrySnapshot();
+  if (domSnap.length > 0) {
+    domSnap.sort((a, b) => b.memberCount - a.memberCount);
+    const totalMembers = domSnap.reduce((s, d) => s + d.memberCount, 0);
+    const top1 = domSnap[0];
+    const top1Share = (100 * top1.memberCount / totalMembers).toFixed(1);
+    const tiny = domSnap.filter((d) => d.memberCount <= 2).length;
+    console.log(`     Domain Registry: ${domSnap.length} domains · ${totalMembers} members`);
+    console.log(`       largest: ${top1.id}/${top1.name.slice(0, 30)} → ${top1.memberCount} (${top1Share}%)`);
+    console.log(`       tiny (≤2 members): ${tiny}`);
+  }
+
+  // 2026-04-25 · §4.0c structural — entity/slot district 검증.
+  const distSnap = engine.getDistrictRegistrySnapshot();
+  if (distSnap.units > 0 && (distSnap.mode === 'entity' || distSnap.mode === 'slot')) {
+    console.log(`     District Registry: mode=${distSnap.mode} · ${distSnap.units} units · ${distSnap.admitted} shards admitted`);
+    if (distSnap.avgMembershipsPerShard !== undefined) {
+      console.log(`       avg memberships/shard: ${distSnap.avgMembershipsPerShard.toFixed(2)}`);
+    }
+    if (distSnap.crossDomainEntityRatio !== undefined) {
+      console.log(`       cross-domain entity ratio: ${(distSnap.crossDomainEntityRatio * 100).toFixed(1)}%  (entity 가 ≥2 domain 에 등장)`);
+    }
+    if (distSnap.slotDistribution) {
+      const dist = distSnap.slotDistribution;
+      const total = Object.values(dist).reduce((s, v) => s + v, 0);
+      const pct = (k: string) => (total ? (100 * (dist[k] ?? 0) / total).toFixed(1) : '0.0');
+      console.log(`       slot dist: place=${pct('place')}% · time=${pct('time')}% · activity=${pct('activity')}% · object=${pct('object')}% · person=${pct('person')}%`);
+    }
+  }
+
   // ── Retrieve (variant 루프) ──
   const variants = args.allVariants
     ? VARIANTS
