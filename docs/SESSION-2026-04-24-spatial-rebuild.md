@@ -172,8 +172,38 @@ heuristic** 이지 외부 기준 아님. 주석상 "무제한 세션 메모리 �
 60Q (~$1.3) 로 현재 67.5% recall 의 downstream 영향 직접 측정 (3) type-conditional
 bar 재정의.
 
+### 4.0b Scene = cross-domain emergent (개념 정정 · 2026-04-24 user)
+
+세션 마무리 직전 user 가 conceptual framing 정정:
+
+> "scene 은 동/구 같은 geographic 레벨 아니라 **도메인을 넘나드는** 거고. entity 는
+> domain 과 scene **섞어서** 쓰는 거지 별도 층 아니지 않냐?"
+
+**이 통찰이 옳음** + 본 세션 측정과도 정합:
+- DOSI 의 scene 은 LPA cluster (token 유사도) → 같은 scene 안에 health + personal +
+  learning domain shards 가 공존 가능. **scene = domain-agnostic emergent grouping**.
+- 즉 scene 자체가 이미 **entity-like**. 별도 entity 층 만드는 건 잉여.
+
+**도시 metaphor 의 정정된 정합**:
+- domain = 시 (커뮤니티 분류)
+- scene = 거리 / 동 (cross-domain emergent — token bond 기반)
+- **domain × scene = 주소 = entity 위치**
+
+**다음 실험 첫 후보 (반시간 · LLM 0)**: `DOSI_BOOST_MODE=product` 추가.
+- 현재 `both` mode = `max(domain, scene)` 합집합 → scene 에 흡수되어 67.5% 동일.
+- 새 `product` mode = `domain_factor × scene_factor` 교집합 → 두 축 동시 매치 일
+  때만 강한 boost. **entity-precision 효과 자동 발생** 가설.
+- 기대: false positive ↓ · hard query 의 entity-like 매칭 ↑.
+- 함정: domain 분류 noise (general 22%) 가 product 양 축 중 하나 망치면 false
+  negative 증가.
+
+이 가설이 검증되면 별도 entity 층 도입 작업 **전부 불필요** (단일 env 변경으로
+도메인 × scene 조합으로 entity emerge).
+
 ### 4.1 Bar 70% 까지 −2.5pp 추가 gap
 
+- **`product` mode (위 §4.0b 가설)** — domain × scene 교집합 boost. 0 LOC 새로
+  만들 필요 없이 한 분기 추가.
 - fine sweep: mult=1.05 · 1.08 시도 가능
 - conditional boost: query type classifier → multi-session/temporal 에만 boost on
 - BM25 self-tuning (IDF smoothing · stopword · query rewriter)
