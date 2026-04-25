@@ -17,10 +17,11 @@ import type {
   SceneCitation,
   StreetMembership,
   Domain,
+  SpatialAddress,
 } from './types.js';
 import { JsonStore } from './storage.js';
 import { EmbeddingIndex, embed, cosineSimilarity } from './embedding.js';
-import { chunkSync, chunkWithEmbedding, inferDomain, inferDomainDistribution, extractEntityKeywords } from './chunker.js';
+import { chunkSync, chunkWithEmbedding, inferDomain, inferDomainDistribution, extractEntityKeywords, classifyKeywordToSlot } from './chunker.js';
 import { assignAllAddresses, addressDecay } from './address.js';
 import { discoverStreets, streetDecay, buildAdjSet } from './street.js';
 import { placeByEmbedding, placeBySpatialContext, clusterToDong } from './placement.js';
@@ -450,21 +451,43 @@ export class SpatialMemoryEngine {
    * LLM noise 로 작용해 제거됨 (2026-04-18). 대신 DistrictUnit.character 를 프롬프트 노출.
    */
   private districtUnits = new Map<string, import('./types.js').DistrictUnit>();
-  private shardToDistrictUnit = new Map<string, string>();
+  /** 2026-04-25 · §4.0c/d structural — shard → 입주한 모든 district ids (multi-membership).
+   *  similarity/off 모드에서는 0~1 entry. entity/slot 모드에서는 다수.
+   *  primary district (단수 호환) = districtIds.values().next().value (insertion order 첫번째). */
+  private shardToDistrictUnits = new Map<string, Set<string>>();
   /**
    * districtMode 기본값 규칙 (Plan D · 2026-04-19):
    *   · DOSI_DISTRICT_MODE 가 명시되어 있으면 그 값 우선.
    *   · 명시 안 됐고 DOSI_DOMAIN_INFERENCE='llm'|'hybrid' 면 'similarity' 로 승격.
    *     (LLM 이 district 정보까지 주는 모드 → 그걸 쓸 수 있게 district 레이어 활성.)
    *   · 둘 다 미지정 → 'off' (이전과 동일).
+   *
+   * 2026-04-25 · 'entity' / 'slot' 모드 추가 (§4.0c structural).
    */
-  private districtMode: 'off' | 'similarity' | 'urban_plan' = (() => {
-    const explicit = process.env.DOSI_DISTRICT_MODE as 'off' | 'similarity' | 'urban_plan' | undefined;
+  private districtMode: 'off' | 'similarity' | 'urban_plan' | 'entity' | 'slot' = (() => {
+    const explicit = process.env.DOSI_DISTRICT_MODE as 'off' | 'similarity' | 'urban_plan' | 'entity' | 'slot' | undefined;
     if (explicit) return explicit;
     const domainMode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
     if (domainMode === 'llm' || domainMode === 'hybrid') return 'similarity';
     return 'off';
   })();
+
+  /** 단수 호환 accessor — primary district = 첫번째 입주 district. similarity 모드 등에서 사용. */
+  private getPrimaryDistrict(shardId: string): string | undefined {
+    const set = this.shardToDistrictUnits.get(shardId);
+    if (!set || set.size === 0) return undefined;
+    return set.values().next().value;
+  }
+
+  /** shard 를 district 에 등록 (multi-membership). entity/slot 모드에서 다중 호출 가능. */
+  private addShardToDistrict(shardId: string, unitId: string): void {
+    let set = this.shardToDistrictUnits.get(shardId);
+    if (!set) {
+      set = new Set();
+      this.shardToDistrictUnits.set(shardId, set);
+    }
+    set.add(unitId);
+  }
   /** DistrictUnit id 생성 카운터. */
   private _districtCounter = 0;
 
@@ -635,6 +658,14 @@ export class SpatialMemoryEngine {
     admissionThreshold: parseFloat(process.env.DOSI_DOMAIN_ADMISSION ?? '0.78'),
     mergeThreshold: parseFloat(process.env.DOSI_DOMAIN_MERGE ?? '0.75'),
   });
+
+  /** 2026-04-25 · embedding 모드 검증용 — 진단 스크립트가 ingest 후 도메인 분포 출력. */
+  getDomainRegistrySnapshot(): Array<{
+    id: string; name: string; memberCount: number; createdAt: number;
+    spatialCenter: [number, number]; spatialMemberCount: number;
+  }> {
+    return this.domainRegistry.snapshot();
+  }
   /** searchShardsOnlyMulti 에서 non-original variant 의 score decay.
    *  default 0.7 — 실험 근거 미확정, Phase III.5 QA ablation 에서 sweep 예정 (0.5 · 0.7 · 1.0). */
   private queryRewriteDecay = parseFloat(process.env.DOSI_QUERY_REWRITE_DECAY ?? '0.7');
@@ -821,22 +852,65 @@ export class SpatialMemoryEngine {
   }
 
   /** DistrictMode 런타임 설정 (A/B 하네스 용). 새 ingest 부터 반영. */
-  setDistrictMode(mode: 'off' | 'similarity' | 'urban_plan'): void {
+  setDistrictMode(mode: 'off' | 'similarity' | 'urban_plan' | 'entity' | 'slot'): void {
     this.districtMode = mode;
   }
-  getDistrictMode(): 'off' | 'similarity' | 'urban_plan' {
+  getDistrictMode(): 'off' | 'similarity' | 'urban_plan' | 'entity' | 'slot' {
     return this.districtMode;
   }
   /** DistrictRegistry 현황 snapshot — 하네스/로깅 용. */
-  getDistrictRegistrySnapshot(): { mode: string; units: number; admitted: number; rejected: number } {
+  getDistrictRegistrySnapshot(): {
+    mode: string;
+    units: number;
+    admitted: number;
+    rejected: number;
+    /** 2026-04-25 · multi-membership 평균 (entity/slot 모드 진단). */
+    avgMembershipsPerShard?: number;
+    /** 2026-04-25 · entity 모드 — cross-domain entity 비율 (domainTags.length ≥ 2 인 entity 수 / 전체). */
+    crossDomainEntityRatio?: number;
+    /** 2026-04-25 · slot 모드 — slot 분포. */
+    slotDistribution?: Record<string, number>;
+  } {
     let rejected = 0;
     for (const u of this.districtUnits.values()) rejected += u.rejectedAttempts;
-    return {
+    let totalMemberships = 0;
+    for (const set of this.shardToDistrictUnits.values()) totalMemberships += set.size;
+    const admittedShards = this.shardToDistrictUnits.size;
+    const out: {
+      mode: string;
+      units: number;
+      admitted: number;
+      rejected: number;
+      avgMembershipsPerShard?: number;
+      crossDomainEntityRatio?: number;
+      slotDistribution?: Record<string, number>;
+    } = {
       mode: this.districtMode,
       units: this.districtUnits.size,
-      admitted: this.shardToDistrictUnit.size,
+      admitted: admittedShards,
       rejected,
     };
+    if (admittedShards > 0) {
+      out.avgMembershipsPerShard = totalMemberships / admittedShards;
+    }
+    if (this.districtMode === 'entity') {
+      let crossDomain = 0, total = 0;
+      for (const u of this.districtUnits.values()) {
+        if (u.kind !== 'entity') continue;
+        total++;
+        if ((u.domainTags?.length ?? 0) >= 2) crossDomain++;
+      }
+      out.crossDomainEntityRatio = total > 0 ? crossDomain / total : 0;
+    }
+    if (this.districtMode === 'slot') {
+      const dist: Record<string, number> = {};
+      for (const u of this.districtUnits.values()) {
+        if (u.kind !== 'slot' || !u.slot) continue;
+        dist[u.slot] = (dist[u.slot] ?? 0) + u.shardIds.length;
+      }
+      out.slotDistribution = dist;
+    }
+    return out;
   }
 
   /**
@@ -845,16 +919,26 @@ export class SpatialMemoryEngine {
    */
   getSpatialFlowSnapshot(): {
     districtUnits: ReadonlyMap<string, import('./types.js').DistrictUnit>;
+    /** 단수 호환 — 각 shard 의 primary district. multi-membership 첫번째. */
     shardToDistrictUnit: ReadonlyMap<string, string>;
+    /** 2026-04-25 · 복수 — 각 shard 가 입주한 모든 districts. */
+    shardToDistrictUnits: ReadonlyMap<string, ReadonlySet<string>>;
     shardToStreet: ReadonlyMap<string, string>;
     streetToShards: ReadonlyMap<string, readonly string[]>;
     streetAdj: ReadonlyMap<string, ReadonlySet<string>>;
     shardToDomain: ReadonlyMap<string, string>;
     clusterAdj: ReadonlyMap<string, ReadonlySet<string>>;
   } {
+    // 단수 호환 map 합성 — 각 shard 의 primary district.
+    const flatMap = new Map<string, string>();
+    for (const [sid, set] of this.shardToDistrictUnits) {
+      const primary = set.values().next().value;
+      if (primary) flatMap.set(sid, primary);
+    }
     return {
       districtUnits: this.districtUnits,
-      shardToDistrictUnit: this.shardToDistrictUnit,
+      shardToDistrictUnit: flatMap,
+      shardToDistrictUnits: this.shardToDistrictUnits,
       shardToStreet: this.shardToStreet,
       streetToShards: this.streetToShards,
       streetAdj: this.streetAdj,
@@ -1213,13 +1297,17 @@ export class SpatialMemoryEngine {
       dongMap = new Map(nodes.map((n) => [n.id, n.domain]));
     }
 
-    // 2. 주소 산출 — domain 기본 주입. districtId 는 DistrictRegistry 가 저장 시점에 주입한 값을 유지.
-    //    기존에 districtId 가 있던 노드는 덮어쓰지 않기 위해 머지 방식으로 업데이트.
+    // 2. 주소 산출 — domain 기본 주입. districtId / districtIds 는 DistrictRegistry 가
+    //    저장 시점에 주입한 값을 유지. 2026-04-25 · multi-membership (entity/slot) 도 보존.
     const addresses = assignAllAddresses(nodes);
     const nodesById = new Map(nodes.map((n) => [n.id, n]));
     for (const [nodeId, addr] of addresses) {
-      const existingDistrictId = nodesById.get(nodeId)?.address?.districtId;
-      const merged = existingDistrictId ? { ...addr, districtId: existingDistrictId } : addr;
+      const existing = nodesById.get(nodeId)?.address;
+      const merged: SpatialAddress = { ...addr };
+      if (existing?.districtId) merged.districtId = existing.districtId;
+      if (existing?.districtIds && existing.districtIds.length > 0) {
+        merged.districtIds = existing.districtIds.slice();
+      }
       this.store.updateNodeAddress(nodeId, merged);
     }
 
@@ -1382,15 +1470,19 @@ export class SpatialMemoryEngine {
       }
     }
 
-    // DistrictUnit 재노출 — shard 의 address.districtId 를 shardToDistrictUnit 역매핑에서 복원.
+    // DistrictUnit 재노출 — shard 의 address.districtIds 를 shardToDistrictUnits multi-map 으로 복원.
     //  (districtUnits 자체는 store 영속 또는 storeMemoryChunked 훅에서 갱신됨.)
-    this.shardToDistrictUnit.clear();
+    //  2026-04-25 · entity/slot 모드 지원 — districtIds 복수 → multi-membership 그대로 복원.
+    this.shardToDistrictUnits.clear();
     const nodeMapForUnit = new Map(nodes.map((n) => [n.id, n]));
     for (const s of shards) {
       for (const aid of s.anchorNodeIds) {
         const node = nodeMapForUnit.get(aid);
-        const unitId = node?.address?.districtId;
-        if (unitId) { this.shardToDistrictUnit.set(s.id, unitId); break; }
+        if (!node?.address) continue;
+        // 복수 districtIds 우선, 없으면 단수 districtId 호환.
+        const ids = node.address.districtIds ?? (node.address.districtId ? [node.address.districtId] : []);
+        for (const unitId of ids) this.addShardToDistrict(s.id, unitId);
+        if (ids.length > 0) break;  // 첫 anchor 에서 정보 얻으면 중단 (LLM 모드 호환)
       }
     }
 
@@ -1414,23 +1506,49 @@ export class SpatialMemoryEngine {
   // ─────────────────────────────────────────────────────────────
 
   /**
-   * shard 의 구(DistrictUnit) 배정 여부 결정.
-   *
-   * Returns: 배정된 구 id, 또는 null (mode=off).
-   *
-   * 전략:
-   *   off         → null (Phase 1 baseline)
-   *   similarity  → 시 안에서 최고 유사도 구에 편입 (threshold 없음), 없으면 신설
-   *   urban_plan  → admissionThreshold 검사, 미달이면 rejectedAttempts++ 후 신설
+   * shard 의 구(DistrictUnit) 배정 — 단수 (primary). multi-membership 모드(entity/slot)
+   * 에서도 첫번째 등록 district 만 반환. 호환성 wrapper.
    */
   findOrAdmitDistrictUnit(
     shard: import('./types.js').Shard,
     anchorNodes: GraphNode[],
-    /** Plan D — LLM 이 준 district/character 힌트 (옵션). 매칭 1차 신호 + 신규 개설 이름. */
     llmHint?: { district?: string; character?: string }
   ): string | null {
-    if (this.districtMode === 'off') return null;
-    if (anchorNodes.length === 0) return null;
+    const ids = this.findOrAdmitDistrictUnits(shard, anchorNodes, llmHint);
+    return ids[0] ?? null;
+  }
+
+  /**
+   * 2026-04-25 · §4.0c/d structural — shard 의 모든 district 배정 (multi-membership).
+   *
+   * Returns: 배정된 구 id 배열. 빈 배열이면 미배정 (mode=off 등).
+   *
+   * 전략:
+   *   off         → []
+   *   similarity  → [single id]  · 시 안에서 최고 유사도 구에 편입 (기존 동작)
+   *   urban_plan  → [single id]  · admissionThreshold 검사 (기존 동작)
+   *   entity      → [N ids]      · shard 가 언급한 각 entity keyword → entity-district 멀티 입주.
+   *                                 unit.domainTags 에 shard.domain 누적 (cross-domain entity 검출).
+   *   slot        → [≤5 ids]     · shard 의 (domain, slot) 쌍별로 district 입주.
+   *                                 한 shard 가 여러 slot 의 entity 언급 시 여러 district.
+   */
+  findOrAdmitDistrictUnits(
+    shard: import('./types.js').Shard,
+    anchorNodes: GraphNode[],
+    llmHint?: { district?: string; character?: string }
+  ): string[] {
+    if (this.districtMode === 'off') return [];
+    if (anchorNodes.length === 0) return [];
+
+    // entity / slot 모드는 별도 헬퍼로 분기 (multi-membership)
+    if (this.districtMode === 'entity') {
+      return this._admitEntityDistricts(shard, anchorNodes);
+    }
+    if (this.districtMode === 'slot') {
+      return this._admitSlotDistricts(shard, anchorNodes);
+    }
+
+    // 이하 similarity / urban_plan — 기존 단수 경로
 
     // 대표 domain (시) = anchor 다수결
     const domainFreq = new Map<string, number>();
@@ -1438,7 +1556,7 @@ export class SpatialMemoryEngine {
     const domain = [...domainFreq.entries()].sort((a, b) => b[1] - a[1])[0][0];
 
     const keywords = this._extractShardKeywords(shard, anchorNodes);
-    if (keywords.length === 0 && !llmHint?.district) return null;
+    if (keywords.length === 0 && !llmHint?.district) return [];
 
     // Plan D · 1차 매칭: LLM district 이름이 기존 unit.llmDistrict 와 같으면 즉시 편입.
     //   기존 코드 경로에는 영향 없음 (llmHint.district 없으면 skip).
@@ -1449,7 +1567,7 @@ export class SpatialMemoryEngine {
         const uLlm = (unit as unknown as { llmDistrict?: string }).llmDistrict;
         if (uLlm && uLlm.toLowerCase() === llmDistrict) {
           this._admitToDistrictUnit(unit, shard, keywords);
-          return unit.id;
+          return [unit.id];
         }
       }
     }
@@ -1467,20 +1585,20 @@ export class SpatialMemoryEngine {
       // threshold 없음 — overlap 0.05 이상이면 편입, 아니면 신설
       if (best && best.score >= 0.05) {
         this._admitToDistrictUnit(best.unit, shard, keywords, llmHint);
-        return best.unit.id;
+        return [best.unit.id];
       }
-    } else {
+    } else if (this.districtMode === 'urban_plan') {
       // urban_plan — 지구단위계획
       if (best && best.score >= best.unit.admissionThreshold) {
         this._admitToDistrictUnit(best.unit, shard, keywords, llmHint);
-        return best.unit.id;
+        return [best.unit.id];
       } else if (best) {
         best.unit.rejectedAttempts++;
       }
     }
 
     // 편입 실패/후보 없음 → 신규 구 개설 (LLM character/district 반영)
-    return this._openNewDistrictUnit(domain, shard, keywords, llmHint);
+    return [this._openNewDistrictUnit(domain, shard, keywords, llmHint)];
   }
 
   /** shard 편입 — keyword drift + character 갱신 + stability 증가.
@@ -1519,7 +1637,7 @@ export class SpatialMemoryEngine {
       (unit as unknown as { llmDistrict?: string }).llmDistrict = llmHint.district;
     }
     unit.characterStability = Math.min(1, unit.totalShards / 10);
-    this.shardToDistrictUnit.set(shard.id, unit.id);
+    this.addShardToDistrict(shard.id, unit.id);
   }
 
   /** 새 구 개설.
@@ -1556,8 +1674,149 @@ export class SpatialMemoryEngine {
       (unit as unknown as { llmDistrict?: string }).llmDistrict = llmHint.district;
     }
     this.districtUnits.set(id, unit);
-    this.shardToDistrictUnit.set(shard.id, id);
+    this.addShardToDistrict(shard.id, id);
     return id;
+  }
+
+  // ── 2026-04-25 · §4.0c/d structural — entity / slot district 등록 ──
+
+  /** entity-district key index — entity keyword → DistrictUnit id (lazy 생성). */
+  private _entityDistrictIndex = new Map<string, string>();
+
+  /** slot-district key index — `${domain}::${slot}` → DistrictUnit id (lazy 생성). */
+  private _slotDistrictIndex = new Map<string, string>();
+
+  /**
+   * 변종 A · entity 모드 — shard text 의 entity keyword 마다 entity-district 다중 입주.
+   *   각 keyword 가 처음 등장하면 district 생성 (kind='entity', entityKey=keyword).
+   *   이후 등장 시 해당 district 의 shardIds 에 추가, domainTags 에 shard 의 primary domain 누적.
+   *
+   * 결과: 한 entity district 에 여러 domain 의 shard 가 모일 수 있음 → cross-domain entity emergence.
+   */
+  private _admitEntityDistricts(
+    shard: import('./types.js').Shard,
+    anchorNodes: GraphNode[]
+  ): string[] {
+    const text = (shard.query ?? '') + ' ' + (shard.content ?? '');
+    const entities = extractEntityKeywords(text);
+    if (entities.size === 0) return [];
+
+    // shard 의 primary domain — anchor 다수결 (chunker 가 이미 결정).
+    //   여러 anchor 가 다른 domain 일 수 있으나, 다수결 기준.
+    const domainFreq = new Map<string, number>();
+    for (const n of anchorNodes) domainFreq.set(n.domain, (domainFreq.get(n.domain) ?? 0) + 1);
+    const primaryDomain = [...domainFreq.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'general';
+
+    const ids: string[] = [];
+    for (const entity of entities) {
+      let unitId: string | undefined = this._entityDistrictIndex.get(entity);
+      let unit: import('./types.js').DistrictUnit | undefined;
+      if (unitId) {
+        unit = this.districtUnits.get(unitId);
+      }
+      if (!unit) {
+        unitId = `entity-${++this._districtCounter}`;
+        unit = {
+          id: unitId,
+          domain: primaryDomain,  // 초기 primary domain. domainTags 에 추가.
+          character: `entity:${entity}`,
+          keywords: [entity],
+          shardIds: [],
+          totalShards: 0,
+          createdAt: Date.now(),
+          lastActiveAt: Date.now(),
+          characterStability: 0,
+          rejectedAttempts: 0,
+          admissionThreshold: 0,
+          kind: 'entity',
+          entityKey: entity,
+          domainTags: [],
+        };
+        this.districtUnits.set(unitId, unit);
+        this._entityDistrictIndex.set(entity, unitId);
+      }
+      // shard 등록 (중복 방지)
+      if (!unit.shardIds.includes(shard.id)) {
+        unit.shardIds.push(shard.id);
+        unit.totalShards = unit.shardIds.length;
+        unit.lastActiveAt = Date.now();
+      }
+      // domain tag 누적
+      if (unit.domainTags && !unit.domainTags.includes(primaryDomain)) {
+        unit.domainTags.push(primaryDomain);
+      }
+      this.addShardToDistrict(shard.id, unitId!);
+      ids.push(unitId!);
+    }
+    return ids;
+  }
+
+  /**
+   * 변종 B · slot 모드 — shard 의 entity 들을 slot 으로 분류하고 (domain, slot) 단위 district 에 입주.
+   *   각 (domain, slot) 쌍이 한 district. 한 shard 가 여러 slot 의 entity 를 언급하면 여러 district 입주.
+   *   (예: "강남역에서 어머니랑 아침 먹었다" → place + person + time + activity 모두 등장 → 4 district)
+   */
+  private _admitSlotDistricts(
+    shard: import('./types.js').Shard,
+    anchorNodes: GraphNode[]
+  ): string[] {
+    const text = (shard.query ?? '') + ' ' + (shard.content ?? '');
+    const entities = extractEntityKeywords(text);
+    if (entities.size === 0) return [];
+
+    const domainFreq = new Map<string, number>();
+    for (const n of anchorNodes) domainFreq.set(n.domain, (domainFreq.get(n.domain) ?? 0) + 1);
+    const domain = [...domainFreq.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'general';
+
+    // 각 entity → slot 분류 → (domain, slot) 별로 모음
+    const slotsTouched = new Map<import('./chunker.js').Slot, string[]>();
+    for (const entity of entities) {
+      const slot = classifyKeywordToSlot(entity);
+      if (!slotsTouched.has(slot)) slotsTouched.set(slot, []);
+      slotsTouched.get(slot)!.push(entity);
+    }
+
+    const ids: string[] = [];
+    for (const [slot, entitiesInSlot] of slotsTouched) {
+      const key = `${domain}::${slot}`;
+      let unitId: string | undefined = this._slotDistrictIndex.get(key);
+      let unit: import('./types.js').DistrictUnit | undefined;
+      if (unitId) {
+        unit = this.districtUnits.get(unitId);
+      }
+      if (!unit) {
+        unitId = `slot-${++this._districtCounter}`;
+        unit = {
+          id: unitId,
+          domain,
+          character: `${domain} / ${slot}`,
+          keywords: entitiesInSlot.slice(0, 10),
+          shardIds: [],
+          totalShards: 0,
+          createdAt: Date.now(),
+          lastActiveAt: Date.now(),
+          characterStability: 0,
+          rejectedAttempts: 0,
+          admissionThreshold: 0,
+          kind: 'slot',
+          slot,
+        };
+        this.districtUnits.set(unitId, unit);
+        this._slotDistrictIndex.set(key, unitId);
+      } else {
+        // keyword drift — 새로 등장한 entity 흡수 (top-10 유지)
+        const merged = new Set([...unit.keywords, ...entitiesInSlot]);
+        unit.keywords = [...merged].slice(0, 10);
+      }
+      if (!unit.shardIds.includes(shard.id)) {
+        unit.shardIds.push(shard.id);
+        unit.totalShards = unit.shardIds.length;
+        unit.lastActiveAt = Date.now();
+      }
+      this.addShardToDistrict(shard.id, unitId!);
+      ids.push(unitId!);
+    }
+    return ids;
   }
 
   /** keyword 교집합 / min(|a|,|b|) — Jaccard 의 비대칭 변형 (민감도↑). */
@@ -2415,20 +2674,44 @@ export class SpatialMemoryEngine {
     //   'all'       = domain + scene + placement 중 max
     //   'product'   = (2026-04-25 · §4.0b) domain × scene 교집합. 양 축 동시 매치일 때만 boost.
     //                 scene-only 의 'domain mismatch ∧ scene match' false positive 제거 가설.
-    const boostMode = (process.env.DOSI_BOOST_MODE ?? 'domain') as 'domain' | 'scene' | 'placement' | 'entity' | 'both' | 'all' | 'product';
+    //   'product-soft' = (2026-04-25 · §4.0b 함정 완화) product 와 동일하되 shard domain
+    //                 이 'general' 또는 unknown 인 경우 domain_f=1.0 fallback (sceneF 단독 boost).
+    //                 단순 single-session query 의 false negative 회복 가설 (scene 의 -1.4pp 회귀 해소).
+    //   'district'  = (2026-04-25 · §4.0c structural) DistrictRegistry 기반 entity/slot lookup.
+    //                 districtMode='entity' 면 query entity → entity-district → shardIds 합집합.
+    //                 districtMode='slot' 면 (query domain, slot) → slot-district → shardIds.
+    //                 §4.0d 의 'entity' shortcut 와 다름 (이건 keyword 교집합만, district 무관).
+    const boostMode = (process.env.DOSI_BOOST_MODE ?? 'domain') as 'domain' | 'scene' | 'placement' | 'entity' | 'both' | 'all' | 'product' | 'product-soft' | 'district';
     const queryDomainRanks = new Map<string, number>(); // domain → factor (0~1)
     const querySceneRanks = new Map<string, number>();  // sceneId → factor (0~1)
     let queryCentroid: { x: number; y: number } | null = null;  // placement boost 용
     let placementNodeMap: Map<string, { x: number; y: number }> | null = null;
-    let queryEntities: Set<string> | null = null;  // variant A · district=entity boost 용
+    let queryEntities: Set<string> | null = null;  // variant A · district=entity boost 용 (shortcut)
+    /** 2026-04-25 · §4.0c structural — query 가 매치한 district id 들. boostMode='district' 만. */
+    const queryDistrictIds = new Set<string>();
     if (addrBoostMult > 1.0) {
-      if (boostMode === 'domain' || boostMode === 'both' || boostMode === 'all' || boostMode === 'product') {
-        const dist = inferDomainDistribution(query);
-        const top3 = dist.slice(0, 3);
-        const factors = [1.0, 0.5, 0.25];
-        top3.forEach((d, idx) => queryDomainRanks.set(d.domain, factors[idx]));
+      if (boostMode === 'domain' || boostMode === 'both' || boostMode === 'all' || boostMode === 'product' || boostMode === 'product-soft') {
+        // 2026-04-25 · embedding 모드 — registry.findNearest 로 query 의 top-3 domain 추론.
+        //   query embedding 과 cosine 가장 가까운 dom-N 들. shardToDomain 도 dom-N 이므로
+        //   boost 매칭 정상 작동. keyword 모드는 기존 inferDomainDistribution (DOMAIN_KEYWORDS) 사용.
+        const queryDomainMode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
+        if (queryDomainMode === 'embedding' && this.domainRegistry.size() > 0) {
+          try {
+            const qEmb = await embed(query);
+            const top3 = this.domainRegistry.findNearest(qEmb, 3);
+            const factors = [1.0, 0.5, 0.25];
+            top3.forEach((d, idx) => queryDomainRanks.set(d.id, factors[idx]));
+          } catch {
+            // embed 실패 → boost 없음 (queryDomainRanks 비어있어 product/domain 분기 no-op)
+          }
+        } else {
+          const dist = inferDomainDistribution(query);
+          const top3 = dist.slice(0, 3);
+          const factors = [1.0, 0.5, 0.25];
+          top3.forEach((d, idx) => queryDomainRanks.set(d.domain, factors[idx]));
+        }
       }
-      if (boostMode === 'scene' || boostMode === 'both' || boostMode === 'all' || boostMode === 'product') {
+      if (boostMode === 'scene' || boostMode === 'both' || boostMode === 'all' || boostMode === 'product' || boostMode === 'product-soft') {
         const sceneVote = new Map<string, number>();
         for (const c of candidateShards.slice(0, 10)) {
           const sh = shardMap.get(c.shardId);
@@ -2448,6 +2731,47 @@ export class SpatialMemoryEngine {
         queryEntities = extractEntityKeywords(query);
         if (process.env.DOSI_DEBUG) {
           console.error(`[dosi-debug] entity-boost: query entities=${[...queryEntities].slice(0,10).join(',')}${queryEntities.size > 10 ? '...' : ''} total=${queryEntities.size}`);
+        }
+      }
+      if (boostMode === 'district') {
+        // 2026-04-25 · §4.0c structural — DistrictRegistry 기반 entity/slot lookup.
+        //   districtMode 에 따라 query 가 매치한 district 들을 수집.
+        if (this.districtMode === 'entity') {
+          const qEntities = extractEntityKeywords(query);
+          for (const e of qEntities) {
+            const id = this._entityDistrictIndex.get(e);
+            if (id) queryDistrictIds.add(id);
+          }
+          if (process.env.DOSI_DEBUG) {
+            console.error(`[dosi-debug] district-boost (entity): qEntities=${qEntities.size} → matched ${queryDistrictIds.size} districts`);
+          }
+        } else if (this.districtMode === 'slot') {
+          // slot 모드 — query 의 primary domain 추정 후 (domain, slot) 페어로 lookup.
+          //   embedding 모드면 registry.findNearest, keyword 면 inferDomainDistribution.
+          const queryDomainMode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
+          let queryDomain = 'general';
+          if (queryDomainMode === 'embedding' && this.domainRegistry.size() > 0) {
+            try {
+              const qEmb = await embed(query);
+              const top1 = this.domainRegistry.findNearest(qEmb, 1);
+              if (top1[0]) queryDomain = top1[0].id;
+            } catch { /* fallback to general */ }
+          } else {
+            const dist = inferDomainDistribution(query);
+            if (dist[0]) queryDomain = dist[0].domain;
+          }
+          const qEntities = extractEntityKeywords(query);
+          const slotsTouched = new Set<string>();
+          for (const e of qEntities) slotsTouched.add(classifyKeywordToSlot(e));
+          for (const slot of slotsTouched) {
+            const id = this._slotDistrictIndex.get(`${queryDomain}::${slot}`);
+            if (id) queryDistrictIds.add(id);
+          }
+          if (process.env.DOSI_DEBUG) {
+            console.error(`[dosi-debug] district-boost (slot): qDomain=${queryDomain} slots=${[...slotsTouched].join(',')} → matched ${queryDistrictIds.size} districts`);
+          }
+        } else if (process.env.DOSI_DEBUG) {
+          console.error(`[dosi-debug] district-boost: districtMode='${this.districtMode}' 는 구조적 미구현 — boost no-op. entity 또는 slot 모드 필요.`);
         }
       }
       if (boostMode === 'placement' || boostMode === 'all') {
@@ -2582,12 +2906,35 @@ export class SpatialMemoryEngine {
 
       // 2026-04-24 · Multi-axis soft boost · domain / scene / placement 중 max factor.
       // 2026-04-25 · §4.0b · 'product' mode 추가 — domain × scene 교집합 (else 분기).
+      // 2026-04-25 · §4.0c · 'district' mode — DistrictRegistry entity/slot lookup.
       let addrFactor = 0;
-      if (addrBoostMult > 1.0 && boostMode === 'product') {
+      if (addrBoostMult > 1.0 && boostMode === 'district') {
+        // district: shard 의 districts ∩ query districts → overlap 비율 → factor [0,1].
+        //   queryDistrictIds 가 비어있으면 (districtMode 미지원 또는 매치 0) factor=0 → no boost.
+        if (queryDistrictIds.size > 0) {
+          const shardDistricts = this.shardToDistrictUnits.get(hit.shardId);
+          if (shardDistricts && shardDistricts.size > 0) {
+            let overlap = 0;
+            for (const id of queryDistrictIds) if (shardDistricts.has(id)) overlap++;
+            addrFactor = overlap / queryDistrictIds.size;
+          }
+        }
+      } else if (addrBoostMult > 1.0 && (boostMode === 'product' || boostMode === 'product-soft')) {
         // product: 양 축 모두 매치일 때만 boost. 한쪽이라도 0 이면 addrFactor=0 → no boost.
-        let domainF = 0;
+        // product-soft (§4.0b 함정 완화): shard domain 이 'general' 또는 unknown 이면
+        //   domain filter 면제 (domainF=1.0) → sceneF 단독 boost. general 22% 의
+        //   false negative 회복 가설. 어제 측정에서 single-session-user 가 product 에서
+        //   −1.4pp 회귀 했던 것을 회복할지 검증.
+        const useSoft = boostMode === 'product-soft';
         const shHitDomain = this.shardToDomain.get(hit.shardId);
-        if (shHitDomain) domainF = queryDomainRanks.get(shHitDomain) ?? 0;
+        let domainF = 0;
+        if (useSoft && (!shHitDomain || shHitDomain === 'general')) {
+          // soft mode 만의 변경: shard domain 이 'general' 또는 unknown → domain filter 면제.
+          domainF = 1.0;
+        } else if (shHitDomain) {
+          // strict product 와 soft 의 non-general 케이스는 동일.
+          domainF = queryDomainRanks.get(shHitDomain) ?? 0;
+        }
         let sceneF = 0;
         if (shard) {
           for (const scId of (shard.anchorClusterIds ?? [])) {
@@ -2835,11 +3182,12 @@ export class SpatialMemoryEngine {
       .sort((a, b) => b.shardCount - a.shardCount)
       .slice(0, 3);
 
-    // 구(DistrictUnit) 집계 — 지구단위 계획 모드 활성화 시만 채워짐 (off 모드는 빈 배열)
+    // 구(DistrictUnit) 집계 — 지구단위 계획 모드 활성화 시만 채워짐 (off 모드는 빈 배열).
+    // 2026-04-25 · entity/slot 모드 — multi-membership 모든 districts 카운트.
     const districtUnitCount = new Map<string, number>();
     for (const hit of candidateShards) {
-      const unitId = this.shardToDistrictUnit.get(hit.shardId);
-      if (unitId) districtUnitCount.set(unitId, (districtUnitCount.get(unitId) ?? 0) + 1);
+      const set = this.shardToDistrictUnits.get(hit.shardId);
+      if (set) for (const unitId of set) districtUnitCount.set(unitId, (districtUnitCount.get(unitId) ?? 0) + 1);
     }
     const activeDistrictUnits = [...districtUnitCount.entries()]
       .map(([districtId, count]) => {
@@ -3031,11 +3379,12 @@ export class SpatialMemoryEngine {
           if (!scene) continue;
           // citation district: 이 scene 의 anchor shard 들이 속한 DistrictUnit 중 최빈 1 개.
           //   (B1 격하 — retrieval 영향 0, citation label 전용. Phase III 2026-04-18 결정.)
+          //   2026-04-25 · multi-membership 모든 districts 합쳐 빈도 집계.
           let citationDistrictId: string | undefined;
           const districtTally = new Map<string, number>();
           for (const sid of scene.shardIds) {
-            const did = this.shardToDistrictUnit.get(sid);
-            if (did) districtTally.set(did, (districtTally.get(did) ?? 0) + 1);
+            const set = this.shardToDistrictUnits.get(sid);
+            if (set) for (const did of set) districtTally.set(did, (districtTally.get(did) ?? 0) + 1);
           }
           if (districtTally.size > 0) {
             citationDistrictId = [...districtTally.entries()].sort((a, b) => b[1] - a[1])[0][0];
@@ -4062,8 +4411,10 @@ export class SpatialMemoryEngine {
     //   default 'keyword' 는 chunk.domain (기존 chunkWithEmbedding 결과) 그대로.
     const domainMode = process.env.DOSI_DOMAIN_INFERENCE ?? 'keyword';
     // 각 chunk 의 LLM 맥락 — 병렬 수집, index 정렬 유지.
+    // 2026-04-25 · 'embedding' 모드 추가 — LLM 호출 없이 DomainRegistry 직접 사용.
+    //   keyword/embedding 모드는 LLM ctx 수집 단계 skip (chunk 루프 내부에서 embedding 으로 처리).
     const chunkContexts: Array<SpatialContext | null> = new Array(chunks.length).fill(null);
-    if (domainMode !== 'keyword') {
+    if (domainMode !== 'keyword' && domainMode !== 'embedding') {
       const contextResults = await Promise.all(
         chunks.map((chunk) =>
           inferSpatialContext(chunk.text).catch(() => null)
@@ -4101,16 +4452,30 @@ export class SpatialMemoryEngine {
       // Node label: stopword 제거 + content word 상위 추출 (Phase 1 cleanup).
       // BM25 인덱싱 + cross-shard 엣지 판정 + memberNodeLabels 해석에 모두 쓰임.
       const label = extractNodeLabel(chunk.text);
-      // chunk.domain 은 chunker 의 keyword inferDomain 또는 Plan D 에서 LLM 으로
-      // 덮어씌워진 값. 어느 쪽이든 chunk 자체 단위로 결정됨 (공간 분산 보존).
-      const domain = chunk.domain;
+      // chunk.domain 은 chunker 의 keyword inferDomain (default 'general' fallback 포함)
+      // 또는 Plan D 의 LLM ctx.city 로 덮어씌워진 값. embedding 모드는 아래 registry 블록에서
+      // 다시 'dom-N' 으로 덮어씀. 따라서 domain 변수는 registry 블록 이후에 capture (line 4154 참조).
       const ctx = chunkContexts[cIdx]; // SpatialContext | null (llm 모드 아니면 null)
 
       // 1) DomainRegistry 에 등록 — city 영역 중심 획득.
-      //    LLM 모드에서만 실행 (keyword 모드는 기존 경로 유지, registry 무관).
+      //    LLM 모드 또는 embedding 모드에서 실행 (keyword 모드는 기존 경로 유지, registry 무관).
       let domainCenter: [number, number] | undefined;
       let domainSpread = 0.05;
-      if (ctx && domainMode !== 'keyword') {
+      if (domainMode === 'embedding') {
+        // 2026-04-25 · embedding 모드 — LLM 없이 cosine threshold + spawn 만으로.
+        //   user 비전 (domain-registry.ts docstring): 도메인 수 fixed 아님, 데이터 누적
+        //   하며 spawn/merge. 'general' fallback 자체가 발생 불가 (모든 shard 가 어딘가 attach).
+        try {
+          const emb = await embed(chunk.text.slice(0, 600));
+          const result = this.domainRegistry.assign(emb);  // suggestedName 없이 cosine 만
+          chunk.domain = result.domainId;  // chunk.domain 을 'dom-N' 으로 덮어씀 (keyword inferDomain 결과 폐기)
+          domainCenter = this.domainRegistry.getSpatialCenter(result.domainId);
+          domainSpread = this.domainRegistry.getSpatialSpread(result.domainId);
+          (chunk as unknown as { _domainId?: string })._domainId = result.domainId;
+        } catch {
+          // embed 또는 assign 실패 → keyword inferDomain 결과 그대로 (chunk.domain 변경 없음)
+        }
+      } else if (ctx && domainMode !== 'keyword') {
         try {
           const emb = await embed(chunk.text.slice(0, 600));
           const result = this.domainRegistry.assign(emb, ctx.city);
@@ -4122,6 +4487,9 @@ export class SpatialMemoryEngine {
           // registry 실패 → 기존 경로로 fallback
         }
       }
+
+      // domain capture — embedding 모드에서 registry 가 chunk.domain 을 'dom-N' 으로 덮어쓴 후 정확.
+      const domain = chunk.domain;
 
       // 2) 좌표 배치 — 모드별 분기.
       let x = 0.5, y = 0.5;
@@ -4289,11 +4657,17 @@ export class SpatialMemoryEngine {
         const top = [...districtFreq.entries()].sort((a, b) => b[1].count - a[1].count)[0];
         llmHint = { district: top[0], character: top[1].character };
       }
-      const districtId = this.findOrAdmitDistrictUnit(shard, anchorNodes, llmHint);
-      if (districtId) {
+      // 2026-04-25 · multi-membership — entity/slot 모드에서 여러 district id 반환.
+      const districtIds = this.findOrAdmitDistrictUnits(shard, anchorNodes, llmHint);
+      if (districtIds.length > 0) {
+        const primary = districtIds[0];
         for (const n of anchorNodes) {
           const addr = n.address ?? { domain: n.domain };
-          this.store.updateNodeAddress(n.id, { ...addr, districtId });
+          this.store.updateNodeAddress(n.id, {
+            ...addr,
+            districtId: primary,
+            districtIds: districtIds.slice(),  // 복사
+          });
         }
       }
     }

@@ -386,6 +386,20 @@ export class DomainRegistry {
     return this.domains.get(id);
   }
 
+  /**
+   * 2026-04-25 · embedding 모드 query 추론용.
+   * 주어진 vector 와 cosine 가장 가까운 top-k domain id 반환 (similarity desc).
+   * boost 의 queryDomainRanks 채우는 데 사용. assign() 의 매칭 로직과 동일 cosine 계산.
+   */
+  findNearest(embedding: Float32Array, k: number): Array<{ id: string; similarity: number }> {
+    const sims: Array<{ id: string; similarity: number }> = [];
+    for (const [id, d] of this.domains) {
+      sims.push({ id, similarity: cosine(d.centroid, embedding) });
+    }
+    sims.sort((a, b) => b.similarity - a.similarity);
+    return sims.slice(0, k);
+  }
+
   snapshot(): Array<{
     id: string; name: string; memberCount: number; createdAt: number;
     spatialCenter: [number, number]; spatialMemberCount: number;
