@@ -242,6 +242,44 @@ scene = 거리 (cross-district) / shard = 건물**.
 
 기대: A (+1~2pp) · B (+1~3pp · MOIM 통합 시) · A+B (+2~5pp).
 
+### 4.0d variant A 테스트의 한계 (솔직한 실패 기록)
+
+session 막판에 variant A (district=entity) 를 시도했으나 **structural 변경 없이
+boost formula 만 추가** 한 shortcut 으로 측정. 결과 67.2% (domain boost 와 동일 ·
+scene 보다 -0.3pp) — 의미 없는 실증.
+
+**제가 한 것 (잘못)**:
+- `extractEntityKeywords(text)` → query/shard keyword set intersection 을 boost factor 로
+- `DistrictRegistry` · `shardToDistrictUnit` · `node.address.districtId` 모두 **손 안 댐**
+- 즉 단순히 keyword intersection 기반 rerank bonus 추가. BM25 signal 과 중복.
+
+**user 의 정확한 지적**:
+- "district 가 entity 로 제대로 설계 되어 있어 지금?" → **아니오**. 그냥 74개 centroid-based 무작위 분포 유지.
+- "district 와 domain 이 원래 설계 안 되어 있어서 점수가 안 나오고 있던 건데" — 맞음. structural 변경이 필요.
+
+**진짜 district=entity structural 구현이 필요한 변경**:
+1. `DistrictRegistry` 에 **entity-seeded 모드** 추가 — DOMAIN_KEYWORDS (또는 NER vocab) 의 각 entry 마다 district 사전 등록 (~500 districts)
+2. `shardToDistrictUnit` (단수) → `shardToDistrictUnits` (복수, MultiMap) — 한 shard 가 여러 entity district 에 멀티 membership
+3. `node.address.districtIds` (복수) — 또는 primary entity + list
+4. Ingest 시 shard content 에서 entity 추출 → 해당 district 들에 shard 등록
+5. Retrieval: query → entity 추출 → 해당 districts 의 shards 정확 lookup (O(1) 인덱스)
+6. 재ingest 필요 (기존 persist 호환 불가)
+
+**예상 signal 차이 (경계해야 할 점)**:
+- Structural 변경 (위 1~6) + 현 DOMAIN_KEYWORDS vocab → boost formula 결과와 수학적으로 **동일** 가능.
+- 왜? query keyword set ∩ shard keyword set 계산을 어디서 하든 같은 signal.
+- 진짜 다른 signal = BM25 가 못 잡는 단어를 entity 가 잡아야 함. 이는 **NER-expanded vocab** (고유명사, 시간 표현, 인물 이름 등) 이 필요.
+
+**다음 세션 실험 옵션 (모두 별도 세션)**:
+| 옵션 | 비용 | 기대 |
+|---|---|---|
+| 1 · Structural 구현만 (현 vocab 그대로) | 1-2시간 | boost formula 와 동일 결과 예상 (반증 실험) |
+| 2 · NER-expanded vocab + structural | 3-4시간 | **진짜 variant A fair test** |
+| 3 · Variant B (slot template) | 1-2일 | top-down structural reasoning (MOIM 쪽 기여) |
+| 4 · Variant A + B 조합 | 1일 (1·2 후) | peak |
+
+**권고 순서**: 다음 세션에 **옵션 2** 로 시작 (NER 포함 fair test). 결과에 따라 옵션 3/4 로 확장.
+
 ### 4.1 Bar 70% 까지 −2.5pp 추가 gap
 
 - **`product` mode (위 §4.0b 가설)** — domain × scene 교집합 boost. 0 LOC 새로
