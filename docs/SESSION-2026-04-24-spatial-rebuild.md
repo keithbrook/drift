@@ -200,6 +200,48 @@ bar 재정의.
 이 가설이 검증되면 별도 entity 층 도입 작업 **전부 불필요** (단일 env 변경으로
 도메인 × scene 조합으로 entity emerge).
 
+### 4.0c District = entity 재정의 (user 의 원래 구상 · 아직 테스트 안 됨)
+
+user 의 추가 통찰: **District 가 원래 entity 층이었음**. 현재 구현은 domain 내부
+uniform partition (74개 · 거의 random) 으로 빠져 있어 entity 역할 못 함.
+
+**원래 설계 vs 현재 구현**:
+| 축 | 원래 설계 | 현재 구현 |
+|---|---|---|
+| District | **entity** (인물·시간·특정단어) | domain 내부 무작위 partition |
+| Domain | district 들의 **묶음** (derived) | 독립 categorical top-level |
+| 방향 | district → domain (bottom-up) | domain → district (top-down) |
+
+도시 metaphor 진짜 원형: **domain = 시 / district = 구 (entity-specific) /
+scene = 거리 (cross-district) / shard = 건물**.
+
+**Phase-1 실험 두 변종 · user 제시**:
+
+**변종 A · District = entity, multi-domain tag**
+- District "강남역" → domain tags {travel, work, personal}
+- Bottom-up · domain 은 entity co-occurrence 로 emergent
+- 효과: entity 찾는 과정에 **자연스럽게 domain 연산** 가능
+- DOSI retrieval 개선 위주
+
+**변종 B · Domain = 지구단위계획 (slot template)**
+- domain "travel" 내부에 {place 30%, time 20%, activity 25%, object 25%} slot
+- Top-down · entity → slot 배정
+- 효과: entity 찾는 과정에서 발견된 **위계를 맥락분석** 에 바로 전달
+- DOMO 통합 시 MOIM reasoning 강화
+
+**비교**:
+| 변종 | 주 효과 | Downstream 활용 | 구현 비용 |
+|---|---|---|---|
+| A | Retrieval 정확도 ↑ | BM25 + entity boost | 반나절 |
+| B | 위계/맥락 reasoning ↑ | MOIM prompt 에 slot inventory 전달 | 1-2일 |
+
+**점검 순서**:
+1. Phase 1: A 단독 측정 (반나절) — entity boost 의 retrieval 기여
+2. Phase 2: B 단독 측정 (1-2일) — slot structure 의 추가 signal
+3. Phase 3: A+B 조합 (1일) — product boost with scene
+
+기대: A (+1~2pp) · B (+1~3pp · MOIM 통합 시) · A+B (+2~5pp).
+
 ### 4.1 Bar 70% 까지 −2.5pp 추가 gap
 
 - **`product` mode (위 §4.0b 가설)** — domain × scene 교집합 boost. 0 LOC 새로

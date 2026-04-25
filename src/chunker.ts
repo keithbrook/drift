@@ -195,6 +195,26 @@ export function inferDomainDistribution(text: string): Array<{ domain: string; s
   return results;
 }
 
+/**
+ * 2026-04-24 variant A · 텍스트 → entity (district) keyword set.
+ *   각 개별 keyword 를 district (entity 단위) 로 취급. DOMAIN_KEYWORDS 의
+ *   entry 를 flatten 해서 text 에 나타나는 keyword 들을 Set 으로 반환.
+ *   Query ∩ shard keyword 교집합이 entity-level 유사도 signal.
+ *
+ *   user 원래 설계: district = entity (인물·시간·특정단어), domain = district
+ *   묶음. DOMAIN_KEYWORDS 의 각 entry 를 district 로 보면 ~500 entity.
+ */
+export function extractEntityKeywords(text: string): Set<string> {
+  const lower = text.toLowerCase();
+  const found = new Set<string>();
+  for (const kws of Object.values(DOMAIN_KEYWORDS)) {
+    for (const kw of kws) {
+      if (lower.includes(kw)) found.add(kw);
+    }
+  }
+  return found;
+}
+
 /** 텍스트에서 도메인 추론 — 키워드 매칭 기반. */
 export function inferDomain(text: string): string {
   const lower = text.toLowerCase();

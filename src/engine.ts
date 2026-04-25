@@ -20,7 +20,7 @@ import type {
 } from './types.js';
 import { JsonStore } from './storage.js';
 import { EmbeddingIndex, embed, cosineSimilarity } from './embedding.js';
-import { chunkSync, chunkWithEmbedding, inferDomain, inferDomainDistribution } from './chunker.js';
+import { chunkSync, chunkWithEmbedding, inferDomain, inferDomainDistribution, extractEntityKeywords } from './chunker.js';
 import { assignAllAddresses, addressDecay } from './address.js';
 import { discoverStreets, streetDecay, buildAdjSet } from './street.js';
 import { placeByEmbedding, placeBySpatialContext, clusterToDong } from './placement.js';
@@ -2413,19 +2413,22 @@ export class SpatialMemoryEngine {
     //   'placement' = (실험 3) 2D 좌표 proximity. query seed centroid 와의 거리 기반 boost
     //   'both'      = domain + scene 중 max
     //   'all'       = domain + scene + placement 중 max
-    const boostMode = (process.env.DOSI_BOOST_MODE ?? 'domain') as 'domain' | 'scene' | 'placement' | 'both' | 'all';
+    //   'product'   = (2026-04-25 · §4.0b) domain × scene 교집합. 양 축 동시 매치일 때만 boost.
+    //                 scene-only 의 'domain mismatch ∧ scene match' false positive 제거 가설.
+    const boostMode = (process.env.DOSI_BOOST_MODE ?? 'domain') as 'domain' | 'scene' | 'placement' | 'entity' | 'both' | 'all' | 'product';
     const queryDomainRanks = new Map<string, number>(); // domain → factor (0~1)
     const querySceneRanks = new Map<string, number>();  // sceneId → factor (0~1)
     let queryCentroid: { x: number; y: number } | null = null;  // placement boost 용
     let placementNodeMap: Map<string, { x: number; y: number }> | null = null;
+    let queryEntities: Set<string> | null = null;  // variant A · district=entity boost 용
     if (addrBoostMult > 1.0) {
-      if (boostMode === 'domain' || boostMode === 'both' || boostMode === 'all') {
+      if (boostMode === 'domain' || boostMode === 'both' || boostMode === 'all' || boostMode === 'product') {
         const dist = inferDomainDistribution(query);
         const top3 = dist.slice(0, 3);
         const factors = [1.0, 0.5, 0.25];
         top3.forEach((d, idx) => queryDomainRanks.set(d.domain, factors[idx]));
       }
-      if (boostMode === 'scene' || boostMode === 'both' || boostMode === 'all') {
+      if (boostMode === 'scene' || boostMode === 'both' || boostMode === 'all' || boostMode === 'product') {
         const sceneVote = new Map<string, number>();
         for (const c of candidateShards.slice(0, 10)) {
           const sh = shardMap.get(c.shardId);
@@ -2437,6 +2440,15 @@ export class SpatialMemoryEngine {
         const topScenes = [...sceneVote.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
         const factors = [1.0, 0.5, 0.25];
         topScenes.forEach(([sc, _], idx) => querySceneRanks.set(sc, factors[idx]));
+      }
+      if (boostMode === 'entity' || boostMode === 'all') {
+        // variant A · user 원래 설계: district = entity.
+        //   각 DOMAIN_KEYWORDS entry 를 district (~500 entities) 로 취급.
+        //   query 의 entity set ∩ shard 의 entity set → 교집합 크기 → factor.
+        queryEntities = extractEntityKeywords(query);
+        if (process.env.DOSI_DEBUG) {
+          console.error(`[dosi-debug] entity-boost: query entities=${[...queryEntities].slice(0,10).join(',')}${queryEntities.size > 10 ? '...' : ''} total=${queryEntities.size}`);
+        }
       }
       if (boostMode === 'placement' || boostMode === 'all') {
         // 실험 3 · 2D 좌표 proximity. query 의 seed top-10 평균 (x,y) = query centroid.
@@ -2569,8 +2581,22 @@ export class SpatialMemoryEngine {
       //   진단: 재랭크 axis 로는 scope 확장이 안 됨 → S6-A' 에서 γ-style scope filter 로 전환.
 
       // 2026-04-24 · Multi-axis soft boost · domain / scene / placement 중 max factor.
+      // 2026-04-25 · §4.0b · 'product' mode 추가 — domain × scene 교집합 (else 분기).
       let addrFactor = 0;
-      if (addrBoostMult > 1.0) {
+      if (addrBoostMult > 1.0 && boostMode === 'product') {
+        // product: 양 축 모두 매치일 때만 boost. 한쪽이라도 0 이면 addrFactor=0 → no boost.
+        let domainF = 0;
+        const shHitDomain = this.shardToDomain.get(hit.shardId);
+        if (shHitDomain) domainF = queryDomainRanks.get(shHitDomain) ?? 0;
+        let sceneF = 0;
+        if (shard) {
+          for (const scId of (shard.anchorClusterIds ?? [])) {
+            const f = querySceneRanks.get(scId) ?? 0;
+            if (f > sceneF) sceneF = f;
+          }
+        }
+        addrFactor = domainF * sceneF;
+      } else if (addrBoostMult > 1.0) {
         if (queryDomainRanks.size > 0) {
           const shHitDomain = this.shardToDomain.get(hit.shardId);
           if (shHitDomain) {
@@ -2581,6 +2607,17 @@ export class SpatialMemoryEngine {
         if (querySceneRanks.size > 0 && shard) {
           for (const scId of (shard.anchorClusterIds ?? [])) {
             const f = querySceneRanks.get(scId) ?? 0;
+            if (f > addrFactor) addrFactor = f;
+          }
+        }
+        // Entity (variant A · district=entity) · keyword set 교집합 비율.
+        if (queryEntities && queryEntities.size > 0 && shard) {
+          const shardEntities = extractEntityKeywords(shard.content);
+          let shared = 0;
+          for (const qe of queryEntities) if (shardEntities.has(qe)) shared++;
+          if (shared > 0) {
+            // factor = shared / query.size · 최대 1.0
+            const f = Math.min(shared / queryEntities.size, 1.0);
             if (f > addrFactor) addrFactor = f;
           }
         }
