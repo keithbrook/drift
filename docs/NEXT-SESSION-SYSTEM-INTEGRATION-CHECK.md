@@ -15,7 +15,26 @@ retrieval 벤치는 통과했지만 시스템 외부와의 인터페이스 (cita
 persistence · MCP server 등) 가 새 schema 와 일치하는지 확인 안 됐음. retrieval 만 작동하고
 다른 곳에서 schema mismatch / NaN propagation / 단수↔복수 혼동 가능성 있음.
 
-## 검증 카테고리 — 핵심 7가지
+## ⚠️ 본질적 우려 — "기획·설계는 있는데 코드 path 가 그걸 안 호출" 패턴
+
+DOSI 개발사에서 반복적으로 발생한 disconnect:
+
+| 사건 | 디자인 의도 | 실제 동작 | 늦게 발견된 시점 |
+|---|---|---|---|
+| §4.0d (어제) | DistrictRegistry · shardToDistrictUnit · address.districtId 모두 갖춘 entity 시스템 | retrieval boost 의 'entity' 모드가 extractEntityKeywords 직접 호출 (DistrictRegistry 무관 — 평행 시스템) | 어제 측정 후 |
+| domain shortcut (오늘) | embedding cluster (cosine threshold + spawn) docstring 명시 | `DOSI_DOMAIN_INFERENCE=keyword` 모드가 DomainRegistry 자체를 우회 | 오늘 §1.3 |
+| multi-membership squash (오늘) | districtIds[] 복수 schema | rebuildSpatial 이 단수로 squash → 평균 1.00 무력화 | 오늘 §1.7 |
+
+**공통 패턴**:
+1. 모듈 X 가 풍부하게 구현됨 (수백 LOC, docstring 도 명시)
+2. 그러나 default 또는 측정용 path 가 X 를 우회
+3. 테스트는 통과 (다른 path 로) → **X 가 정말 작동하는지 검증 안 됨**
+4. 한참 후 measurement anomaly 추적 중 발견 → 시간 낭비
+
+이 검증 세션의 **본질적 목적** = 위 패턴이 오늘 commit (~640 LOC) 에 또 숨어있는지 색출.
+schema mismatch 같은 micro-issue 보다 **훨씬 우선**.
+
+## 검증 카테고리 — 11가지 (micro 7 + macro 4)
 
 ### 1. Schema 일관성
 
@@ -158,8 +177,161 @@ done
 - `test-real-data.ts` — 실제 데이터 round-trip
 - `test-address-context-roundtrip.ts` — 주소 직렬화
 
+---
+
+## 🎯 Macro 카테고리 — disconnect 패턴 색출
+
+위 §1~7 은 micro-issue (schema · citation · persistence). 아래 §8~11 이 **본질적 우려 → "기획 vs
+구현 disconnect" 색출의 핵심 도구**.
+
+### 8. Vision-to-code traceability matrix
+
+DOSI 의 모든 design docs 의 비전 항목을 enumerate 하고 각 항목이 코드에서 어떤 모듈 / 함수 /
+필드로 구현됐는지 추적.
+
+**대상 docs** (모두 `docs/` 또는 root):
+- `CLAUDE.md` (user 의 글로벌 작업 원칙)
+- `PATH-BETA-DOMO-LITE-PROMPT.md` (DOMO lite α 비전 + 포팅 대상)
+- `docs/SCENE-NAMING.md` (네이밍 규약)
+- `docs/SESSION-2026-04-18*.md` ~ `SESSION-2026-04-25*.md` (모든 세션 노트의 비전 항목)
+- `docs/E-DIAGNOSIS-LAYER-BC.md`
+- `src/domain-registry.ts` 등 핵심 파일의 file-level docstring (의도된 design)
+- 기타 `docs/*.md`
+
+**작업 절차**:
+1. 위 docs 의 모든 "디자인 결정" 항목 list-up (예: "domain 은 동적 생성", "scene = cross-domain emergent",
+   "district = entity multi-domain tag", "MOIM v0.1.8 contract 의 sceneMembers[]", "halo Top-K clip", ...)
+2. 각 항목에 대해 코드 reference 찾기:
+   - 어느 파일의 어느 함수/필드/env var 로 구현됐는지
+   - 호출 path 가 default 또는 measurement path 에서 활성화되는지
+   - **호출되지 않으면 → dead spec / dormant module 표시**
+3. 결과를 `docs/SYSTEM-INTEGRATION-AUDIT-2026-04-26.md` 의 매트릭스 표로 정리
+
+**예상 표 형식**:
+```
+| Vision (출처) | 구현 위치 | Active in default? | Active in test? | 상태 |
+|---|---|---|---|---|
+| "scene = cross-domain emergent" (§4.0b) | engine.ts buildSceneNetwork | ✅ | ✅ | OK |
+| "domain 동적 spawn" (domain-registry docstring) | DomainRegistry.assign | ❌ default keyword 모드 우회 | ✅ embedding 모드만 | ⚠️ default 비활성 |
+| "district = entity multi-membership" (§4.0c) | _admitEntityDistricts | ❌ DOSI_DISTRICT_MODE=entity 만 | ✅ | ⚠️ |
+| "MOIM v0.1.8 sceneMembers[]" (§14) | (찾기) | ? | ? | TBD |
+```
+
+**Disconnect 의심 위치 우선 점검**:
+- `extractEntityKeywords` — 어제 §4.0d 의 shortcut. 지금도 boostMode='entity' 에서 호출됨. DistrictRegistry
+  와 무관한 평행 시스템. deprecated 표시 또는 제거 결정.
+- LLM mode (`DOSI_DOMAIN_INFERENCE=llm/hybrid`) 가 embedding mode 이후에도 작동하는지. 둘이 평행 path.
+- `DistrictUnit.character` (LLM 형식) vs entity 모드의 `character: 'entity:keyword'` 형식 — citation
+  rendering 일관성.
+
+### 9. Activation matrix (env 조합 × feature)
+
+DOSI 는 여러 env vars 의 조합으로 동작 결정. 각 조합이 실제로 어떤 path 를 활성화하는지 명시 안 됨.
+
+**핵심 env vars**:
+- `DOSI_DOMAIN_INFERENCE` ∈ {keyword, embedding, llm, hybrid}
+- `DOSI_DISTRICT_MODE` ∈ {off, similarity, urban_plan, entity, slot}
+- `DOSI_BOOST_MODE` ∈ {domain, scene, placement, entity, both, all, product, product-soft, district}
+- `DOSI_ADDRESS_BOOST_MULT` (1.0 → boost off · >1.0 → boost on)
+- `DOSI_RERANK_*` (각 axis on/off)
+- `DOSI_SCENE_PROPAGATION` ∈ {off, 1hop, 2hop}
+
+**작업**:
+1. 모든 가능한 조합 enumerate (현실적으로는 의미 있는 ~15-20 조합)
+2. 각 조합에서:
+   - Ingest path 어떤 함수 chain 호출되나?
+   - Retrieval path 어떤 함수 chain 호출되나?
+   - 어떤 모듈이 idle 인가?
+3. **"이 조합에서는 X 가 활성화된다고 의도했는데 실제로는 우회됨"** 케이스 색출
+
+**도구**:
+- DOSI_DEBUG=1 환경에서 한 query 돌리면 [dosi-debug] 로그 출력. 이걸 조합 별로 비교.
+- 정적 분석: env var 별로 grep `process.env.DOSI_*` 위치 list-up
+
+**예상 산출물**:
+```
+| DOMAIN | DISTRICT | BOOST | Ingest active modules | Retrieve active boost | 의도 vs 실제 |
+|---|---|---|---|---|---|
+| keyword | off | domain | chunkSync.inferDomain | inferDomainDistribution | OK |
+| embedding | entity | district | chunkSync + assign + entity-districts | findNearest + queryDistrictIds overlap | OK |
+| keyword | entity | district | ❌ entity register? | extractEntityKeywords (shortcut) | DISCONNECT |
+| ... | ... | ... | ... | ... | ... |
+```
+
+### 10. Dormant module / dead reference detection
+
+정의됐지만 실제로 호출되지 않는 코드 색출. 평행 시스템의 흔적.
+
+**점검 명령**:
+```bash
+# A) export 된 함수 중 import 0 회
+for sym in $(grep -rE "^export (function|const|class) [A-Z]" src/ | sed -E 's/.*export (function|const|class) ([a-zA-Z_]+).*/\2/'); do
+  count=$(grep -rE "(import \{[^}]*\b${sym}\b|\b${sym}\(|\.${sym}\b)" src/ | grep -v "$(grep -rl "^export.*${sym}" src/)" | wc -l)
+  echo "$sym: $count callers"
+done | sort -k2 -n | head -20
+
+# B) DOSI_* env var 중 read 0 회
+grep -hoE "DOSI_[A-Z_]+" src/*.ts docs/*.md | sort -u > /tmp/all-env-vars.txt
+for v in $(cat /tmp/all-env-vars.txt); do
+  count=$(grep -rE "process\.env\.${v}\b" src/ | wc -l)
+  echo "$v: $count reads"
+done | grep " 0 reads"
+
+# C) types.ts 의 새 필드 중 read 0 회
+for field in districtIds kind entityKey domainTags slot; do
+  reads=$(grep -rE "\.${field}\b" src/ | grep -v "types.ts" | wc -l)
+  echo "$field: $reads usages"
+done
+
+# D) 함수 정의 직후 caller 없는지
+grep -rE "^export function|^  (private|public|protected) [a-zA-Z_]+\(" src/ | head -50
+```
+
+**예상 발견**:
+- 어제 §4.0d 의 `extractEntityKeywords` shortcut — 의도적 deprecated? 또는 실수로 남은 dead code?
+- `DOSI_RERANK_CITY_W` 같은 env var — 정의는 있지만 default 0.2 로 별 영향 없음. read 회수 점검.
+- `DistrictUnit.semanticCentroid` — 정의됐지만 실제 사용처 있는지
+
+### 11. End-to-end signal flow trace
+
+한 실제 query 가 들어왔을 때 어떤 signal 들이 어떻게 합산되는지 step-by-step 추적.
+
+**작업**:
+1. Sample query 5 개 선택 (multi-session / single-session / temporal · 다양한 type)
+2. 각 query 에 대해 `DOSI_DEBUG=1` 으로 retrieval 실행
+3. log 에서 다음 정보 추출:
+   - BM25 + embedding 의 hybrid seed score (어디서 나왔나)
+   - 5 axis rerank bonus (coherence / city / ancestry / recency / scene) 각각의 기여
+   - addr boost (domain / scene / district 어떤 게 적용됐나, mult 얼마)
+   - 최종 score 계산 식 (의도와 일치하는가)
+4. **의도된 모든 boost / filter 가 실제로 적용됐는지 검증**
+
+**산출물**:
+```
+Query: "What time do I stop checking work emails?"
+  Type: temporal-reasoning
+  Seed top-5 (BM25+emb): [shard-A: 0.85, shard-B: 0.72, ...]
+  Rerank:
+    coherence: +0.12 (street density 3, weight 0.5)
+    city: +0.04 (domain match, weight 0.2)
+    ancestry: 0
+    recency: +0.01 (5일 전, weight 0.10)
+    scene: +0.08 (sceneId-7 hit count 3)
+  Addr boost:
+    boostMode=district, queryDistrictIds={ent-15, ent-203}
+    shard-A districts={ent-15, ent-89}, overlap 1/2 = 0.5
+    addrFactor = 0.5 → addrMult = 1.05
+  Final: 0.85 * 1.21 * 1.05 = 1.080  (top 1)
+  Expected: shard-A ✅
+```
+
+이 trace 가 의도된 path 와 일치하면 system integration OK. 안 맞으면 어디서 drop 됐는지 찾기.
+
+---
+
 ## 검증 체크리스트
 
+**Micro (§1~7)**:
 - [ ] §1 schema 일관성 — 단수 districtId 가정 코드 모두 발견 + 평가
 - [ ] §2 citation 에 multi-membership 정보 노출 확인 (또는 해당 없음 명시)
 - [ ] §3 persistence — graph.json 에 districtIds 보존 + 재load 동작
@@ -167,6 +339,13 @@ done
 - [ ] §5 backward compat — 어제 persist 로 오늘 코드 실행 OK
 - [ ] §6 진단 도구 — diag-*.ts 호환성 점검
 - [ ] §7 test suite — 단위 테스트 모두 통과
+
+**Macro (§8~11) — disconnect 색출의 핵심**:
+- [ ] §8 Vision-to-code matrix — 모든 design docs 의 비전 항목 vs 코드 mapping. **disconnect 케이스 모두 list-up**
+- [ ] §9 Activation matrix — env 조합 별 활성화 path. **의도 vs 실제 불일치 케이스 색출**
+- [ ] §10 Dormant module — 정의됐지만 caller 0 인 코드. dead 또는 deprecated 분류
+- [ ] §11 E2E signal flow — sample query 5 개 trace. 의도된 모든 boost 적용됐는지 검증
+
 - [ ] 결과 정리 → `docs/SYSTEM-INTEGRATION-AUDIT-2026-04-26.md` 작성
 
 ## 발견 시 처리 원칙
